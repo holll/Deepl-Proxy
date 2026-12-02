@@ -83,6 +83,32 @@ func TestImportLegacyWebhook(t *testing.T) {
 	}
 }
 
+func TestImportLegacyCacheKeySetting(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		yaml     string
+		disabled bool
+	}{
+		{name: "omitted", yaml: "cache:\n  ttl_days: 2\n"},
+		{name: "false", yaml: "cache:\n  ttl_days: 2\n  legacy_key_disabled: false\n"},
+		{name: "true", yaml: "cache:\n  ttl_days: 2\n  legacy_key_disabled: true\n", disabled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(tc.yaml), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, ok, err := ImportLegacy(path)
+			if err != nil || !ok {
+				t.Fatalf("ImportLegacy: ok=%v err=%v", ok, err)
+			}
+			if cfg.Cache.LegacyKeyDisabled != tc.disabled || cfg.Cache.TTLDays != 2 {
+				t.Fatalf("cache = %+v; want legacy_key_disabled=%v, ttl_days=2", cfg.Cache, tc.disabled)
+			}
+		})
+	}
+}
+
 func TestLoadWebhookEnvOverrides(t *testing.T) {
 	dir := chdirTemp(t)
 	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("webhook:\n  enabled: false\n"), 0o600); err != nil {
