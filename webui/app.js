@@ -66,6 +66,9 @@ const dom = {
 
   tb: byId('tb'),
   keysCount: byId('keysCount'),
+  quotaValue: byId('quotaValue'),
+  quotaUnit: byId('quotaUnit'),
+  quotaNote: byId('quotaNote'),
   keyTestToast: byId('keyTestToast'),
   keyTestToastMessage: byId('keyTestToastMessage'),
   keyTestToastClose: byId('keyTestToastClose'),
@@ -282,6 +285,7 @@ function showApp() {
   dom.loginError.textContent = '';
   dom.token.removeAttribute('aria-invalid');
   dom.tokenField.classList.remove('is-invalid');
+  setQuotaSummary('加载中…', '按最近获取的用量计算');
   dom.app.hidden = false;
 }
 
@@ -345,20 +349,65 @@ function siteBadge(key) {
   }
 }
 
-function usageCell(key) {
-  const count = key.character_count;
-  const limit = key.character_limit;
-  const hasCount = Number.isFinite(count) && count >= 0;
-  const hasLimit = Number.isFinite(limit) && limit >= 0;
-  if (!hasCount && !hasLimit) return '<span class="cell-note">未获取</span>';
+function keyUsage(key) {
+  // DeepLX 没有用量接口；即使有旧快照，也不视为当前额度。
+  const count = key.provider === 'deeplx' ? undefined : key.character_count;
+  const limit = key.provider === 'deeplx' ? undefined : key.character_limit;
+  const hasCount = Number.isSafeInteger(count) && count >= 0;
+  const hasLimit = Number.isSafeInteger(limit) && limit >= 0;
+  return {
+    used: hasCount ? count : null,
+    limit: hasLimit ? limit : null,
+    remaining: hasCount && hasLimit && limit > 0 ? Math.max(0, limit - count) : null
+  };
+}
 
-  const used = hasCount ? numberFormat.format(count) : '未知';
-  const total = !hasLimit ? '未知' : limit === 0 ? '不限' : numberFormat.format(limit);
-  const hasQuota = hasCount && hasLimit && limit > 0;
+function setQuotaSummary(value, note, showUnit = false) {
+  dom.quotaValue.textContent = value;
+  dom.quotaUnit.hidden = !showUnit;
+  dom.quotaNote.textContent = note;
+}
+
+function renderQuotaSummary(keys) {
+  let active = 0;
+  let unlimited = 0;
+  let unknown = 0;
+  let total = 0n;
+  for (const key of keys) {
+    if (key.status !== 'active') continue;
+    active += 1;
+    const { limit, remaining } = keyUsage(key);
+    if (limit === 0) unlimited += 1;
+    else if (remaining === null) unknown += 1;
+    else total += BigInt(remaining);
+  }
+
+  if (!active) {
+    setQuotaSummary('0', '没有已启用的 Key', true);
+    return;
+  }
+
+  const details = [`${numberFormat.format(active)} 个 Key 已启用`];
+  if (unlimited) details.push(`${numberFormat.format(unlimited)} 个不限额度`);
+  if (unknown) details.push(`${numberFormat.format(unknown)} 个用量未知`);
+  if (unlimited) setQuotaSummary('不限', details.join(' · '));
+  else if (unknown === active) setQuotaSummary('未知', details.join(' · '));
+  else {
+    details.push(unknown ? '仅合计已知额度' : '按最近获取的用量计算');
+    setQuotaSummary(numberFormat.format(total), details.join(' · '), true);
+  }
+}
+
+function usageCell(key) {
+  const { used: count, limit, remaining: balance } = keyUsage(key);
+  if (count === null && limit === null) return '<span class="cell-note">未获取</span>';
+
+  const used = count === null ? '未知' : numberFormat.format(count);
+  const total = limit === null ? '未知' : limit === 0 ? '不限' : numberFormat.format(limit);
+  const hasQuota = balance !== null;
   const pct = hasQuota ? Math.min(100, Math.round((count / limit) * 100)) : null;
   const level = pct >= 95 ? ' is-danger' : pct >= 80 ? ' is-warn' : '';
-  const remaining = hasLimit && limit === 0 ? '不限' : hasQuota
-    ? `${numberFormat.format(Math.max(0, limit - count))} 字符` : '未知';
+  const remaining = limit === 0 ? '不限' : hasQuota ? `${numberFormat.format(balance)} 字符` : '未知';
   const amount = hasQuota ? `${pct}%(${used}/${total})` : `已用 ${used} / ${total} 字符`;
   return `<div class="usage">
       <span class="usage-remaining">剩余 ${remaining}</span>
@@ -409,6 +458,7 @@ function keyStatusRank(key) {
 }
 
 function renderKeys() {
+  renderQuotaSummary(state.keys);
   dom.keysCount.textContent = state.keys.length ? `${numberFormat.format(state.keys.length)} 个 Key` : '';
   dom.tb.innerHTML = state.keys.length
     ? [...state.keys].sort((a, b) => keyStatusRank(a) - keyStatusRank(b)).map(keyRow).join('')
@@ -423,11 +473,13 @@ async function loadKeys(options) {
   try {
     const data = await api(API.keys);
     if (gen !== state.gen) return false;
-    state.keys = Array.isArray(data && data.keys) ? data.keys : [];
+    if (!Array.isArray(data?.keys)) throw new ApiError('响应格式不正确');
+    state.keys = data.keys;
     renderKeys();
     return true;
   } catch (err) {
     if (gen !== state.gen) return false;
+    setQuotaSummary('无法读取', 'Key 列表加载失败，请重试');
     notify(`Key 列表加载失败：${err.message}`, 'error');
     return false;
   }

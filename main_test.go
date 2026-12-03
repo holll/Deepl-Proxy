@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -194,9 +195,7 @@ func (h *harness) translateJSON(payload any, extra map[string]string) (int, http
 		h.t.Fatalf("marshal payload: %v", err)
 	}
 	hdr := map[string]string{"Authorization": "Bearer " + testGatewayToken}
-	for k, v := range extra {
-		hdr[k] = v
-	}
+	maps.Copy(hdr, extra)
 	return h.do(http.MethodPost, "/v2/translate", "application/json", body, hdr)
 }
 
@@ -312,7 +311,7 @@ func TestAdminKeySecretRequiresAdminAndIsNotInList(t *testing.T) {
 
 	login, hdr, body := h.do(http.MethodPost, "/admin/login", "application/json", []byte(`{"admin_token":"`+testAdminToken+`"}`), nil)
 	assertStatus(t, login, http.StatusOK, body)
-	cookie := strings.SplitN(hdr.Get("Set-Cookie"), ";", 2)[0]
+	cookie, _, _ := strings.Cut(hdr.Get("Set-Cookie"), ";")
 	status, hdr, body = h.do(http.MethodGet, path, "", nil, map[string]string{"Cookie": cookie})
 	assertStatus(t, status, http.StatusOK, body)
 	if hdr.Get("Cache-Control") != "no-store" {
@@ -469,7 +468,7 @@ func TestNoCacheRequestBypassesCache(t *testing.T) {
 	h.addKey("dl", "deepl")
 
 	payload := map[string]any{"text": "hello", "target_lang": "ZH"}
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		status, hdr, body := h.translateJSON(payload, map[string]string{"x-no-cache": "1"})
 		assertStatus(t, status, http.StatusOK, body)
 		assertCacheStatus(t, hdr, "MISS")

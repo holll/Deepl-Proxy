@@ -234,7 +234,7 @@ func (n *Notifier) deliverWithRetry(ctx context.Context, cfg config.WebhookConfi
 	const attempts = 3
 	backoff := 300 * time.Millisecond
 	var lastErr error
-	for i := 0; i < attempts; i++ {
+	for i := range attempts {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}

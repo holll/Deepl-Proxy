@@ -216,7 +216,7 @@ func TestResetAdminToken(t *testing.T) {
 
 func TestGenerateAdminToken(t *testing.T) {
 	seen := make(map[string]bool)
-	for i := 0; i < 20; i++ {
+	for range 20 {
 		token, err := GenerateAdminToken()
 		if err != nil {
 			t.Fatal(err)

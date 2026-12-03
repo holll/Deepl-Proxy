@@ -522,6 +522,38 @@ main:focus-visible {
   color: var(--text-faint);
 }
 
+.quota-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  justify-content: space-between;
+  gap: var(--sp-2) var(--sp-5);
+  padding: var(--sp-3) var(--sp-4);
+  border-inline-start: 3px solid var(--accent);
+}
+
+.quota-summary-reading,
+.quota-summary-note {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.quota-summary-value {
+  margin-block-start: var(--sp-1);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: clamp(1.5rem, 1.25rem + 1vw, 2rem);
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+}
+
+.quota-summary-value span,
+.quota-summary-note {
+  color: var(--text-dim);
+  font-family: var(--font-sans);
+  font-size: 0.8125rem;
+}
+
 /* ---------- 新增表单 ---------- */
 
 .add-form {

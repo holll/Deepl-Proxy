@@ -159,8 +159,7 @@ func TestNotifierGetTemplate(t *testing.T) {
 		MinIntervalSeconds: 0,
 		NotifyNoKeys:       true,
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	n := NewNotifier(ctx, cfg)
 	defer n.Close()
 	n.Notify(Notification{Event: EventNoKeys, Title: "无可用 Key", Message: "没有可用 key", Level: "warning"})
@@ -201,8 +200,7 @@ func TestNotifierDeduplicatesWithinWindow(t *testing.T) {
 		MinIntervalSeconds: 3600,
 		NotifyNoKeys:       true,
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	n := NewNotifier(ctx, cfg)
 	defer n.Close()
 
@@ -240,8 +238,7 @@ func TestNotifierRetriesServerErrors(t *testing.T) {
 		MinIntervalSeconds: 0,
 		NotifyNoKeys:       true,
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	n := NewNotifier(ctx, cfg)
 	defer n.Close()
 	n.Notify(Notification{Event: EventNoKeys, Message: "重试我"})

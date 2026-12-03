@@ -286,14 +286,12 @@ func (kr *Keyring) sampleUsageAsync(ctx context.Context, k models.DeeplKey) {
 	}
 	// 采样与单次请求无关，但必须继承应用关闭，并有独立有限预算。
 	base := kr.lifecycle
-	kr.usageWG.Add(1)
-	go func() {
-		defer kr.usageWG.Done()
+	kr.usageWG.Go(func() {
 		defer func() { <-kr.usageSem }()
 		fctx, cancel := context.WithTimeout(base, usageFetchTimeout)
 		defer cancel()
 		_, _ = kr.fetchAndSaveUsage(fctx, k.ID, k.AuthKey, k.Endpoint, k.Provider)
-	}()
+	})
 }
 
 // Close prevents new usage samples and waits for already bounded workers.

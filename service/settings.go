@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"log"
+	"maps"
 	"strconv"
 	"strings"
 	"sync"
@@ -133,9 +134,7 @@ func (s *Settings) Overrides() map[string]string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make(map[string]string, len(s.overrides))
-	for k, v := range s.overrides {
-		out[k] = v
-	}
+	maps.Copy(out, s.overrides)
 	return out
 }
 
@@ -155,9 +154,7 @@ func (s *Settings) Update(ctx context.Context, patch map[string]*string) (*confi
 	defer s.mu.Unlock()
 
 	next := make(map[string]string, len(s.overrides))
-	for k, v := range s.overrides {
-		next[k] = v
-	}
+	maps.Copy(next, s.overrides)
 	allowed := make(map[string]bool, len(SettingKeys()))
 	for _, k := range SettingKeys() {
 		allowed[k] = true
@@ -287,8 +284,8 @@ func (s *Settings) WebhookConfig() (config.WebhookConfig, map[string]string) {
 	all := s.Overrides()
 	ov := make(map[string]string)
 	for k, v := range all {
-		if strings.HasPrefix(k, webhookPrefix) {
-			ov[strings.TrimPrefix(k, webhookPrefix)] = v
+		if after, ok := strings.CutPrefix(k, webhookPrefix); ok {
+			ov[after] = v
 		}
 	}
 	return cfg.Webhook, ov
@@ -360,8 +357,8 @@ func resolveSettings(base *config.Config, overrides map[string]string) *config.C
 
 	webhookOverrides := make(map[string]string)
 	for k, v := range overrides {
-		if strings.HasPrefix(k, webhookPrefix) {
-			webhookOverrides[strings.TrimPrefix(k, webhookPrefix)] = v
+		if after, ok := strings.CutPrefix(k, webhookPrefix); ok {
+			webhookOverrides[after] = v
 		}
 	}
 	cfg.Webhook = ResolveWebhookConfig(cfg.Webhook, webhookOverrides)
