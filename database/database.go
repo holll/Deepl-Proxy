@@ -105,6 +105,8 @@ func migrate(ctx context.Context, db *sql.DB) error {
 			last_checked_at INTEGER,
 			character_count INTEGER,
 			character_limit INTEGER,
+			api_key_character_count INTEGER,
+			api_key_character_limit INTEGER,
 			created_at      INTEGER NOT NULL,
 			updated_at      INTEGER NOT NULL
 		)`,
@@ -134,6 +136,14 @@ func migrate(ctx context.Context, db *sql.DB) error {
 	if err := ensureColumn(ctx, db, "deepl_keys", "quota_period",
 		"ALTER TABLE deepl_keys ADD COLUMN quota_period TEXT NOT NULL DEFAULT 'auto'"); err != nil {
 		return fmt.Errorf("migration quota_period: %w", err)
+	}
+	if err := ensureColumn(ctx, db, "deepl_keys", "api_key_character_count",
+		"ALTER TABLE deepl_keys ADD COLUMN api_key_character_count INTEGER"); err != nil {
+		return fmt.Errorf("migration api_key_character_count: %w", err)
+	}
+	if err := ensureColumn(ctx, db, "deepl_keys", "api_key_character_limit",
+		"ALTER TABLE deepl_keys ADD COLUMN api_key_character_limit INTEGER"); err != nil {
+		return fmt.Errorf("migration api_key_character_limit: %w", err)
 	}
 	return nil
 }
@@ -289,16 +299,23 @@ func UpdateKey(ctx context.Context, db *sql.DB, id int64, name, authKey, endpoin
 	ctx, cancel := context.WithTimeout(ctx, OperationTimeout)
 	defer cancel()
 	now := time.Now().UnixMilli()
-	if status != nil && *status == "active" {
-		_, err := exec(ctx, db,
-			"UPDATE deepl_keys SET name=COALESCE(?,name), auth_key=COALESCE(?,auth_key), endpoint=COALESCE(?,endpoint), provider=COALESCE(?,provider), quota_period=COALESCE(?,quota_period), status=?, disable_type=NULL, disabled_until=NULL, updated_at=? WHERE id=?",
-			name, authKey, endpoint, provider, quotaPeriod, *status, now, id,
-		)
-		return err
-	}
-	_, err := exec(ctx, db,
-		"UPDATE deepl_keys SET name=COALESCE(?,name), auth_key=COALESCE(?,auth_key), endpoint=COALESCE(?,endpoint), provider=COALESCE(?,provider), quota_period=COALESCE(?,quota_period), status=COALESCE(?,status), updated_at=? WHERE id=?",
-		name, authKey, endpoint, provider, quotaPeriod, status, now, id,
+	// SQLite evaluates SET expressions using the old row, so credential changes
+	// and invalidation of their usage snapshot are committed atomically.
+	const changed = `(COALESCE(:auth_key, auth_key) IS NOT auth_key OR COALESCE(:endpoint, endpoint) IS NOT endpoint)`
+	_, err := exec(ctx, db, `UPDATE deepl_keys SET
+		name=COALESCE(:name, name), auth_key=COALESCE(:auth_key, auth_key), endpoint=COALESCE(:endpoint, endpoint),
+		provider=COALESCE(:provider, provider), quota_period=COALESCE(:quota_period, quota_period), status=COALESCE(:status, status),
+		disable_type=CASE WHEN :status='active' THEN NULL ELSE disable_type END,
+		disabled_until=CASE WHEN :status='active' THEN NULL ELSE disabled_until END,
+		character_count=CASE WHEN `+changed+` THEN NULL ELSE character_count END,
+		character_limit=CASE WHEN `+changed+` THEN NULL ELSE character_limit END,
+		api_key_character_count=CASE WHEN `+changed+` THEN NULL ELSE api_key_character_count END,
+		api_key_character_limit=CASE WHEN `+changed+` THEN NULL ELSE api_key_character_limit END,
+		last_checked_at=CASE WHEN `+changed+` THEN NULL ELSE last_checked_at END,
+		updated_at=:now WHERE id=:id`,
+		sql.Named("name", name), sql.Named("auth_key", authKey), sql.Named("endpoint", endpoint),
+		sql.Named("provider", provider), sql.Named("quota_period", quotaPeriod), sql.Named("status", status),
+		sql.Named("now", now), sql.Named("id", id),
 	)
 	return err
 }
@@ -333,7 +350,7 @@ func ReactivateExpiredKeys(ctx context.Context, db *sql.DB, now int64) (int64, e
 func GetAllKeys(ctx context.Context, db *sql.DB) ([]models.DeeplKey, error) {
 	ctx, cancel := context.WithTimeout(ctx, OperationTimeout)
 	defer cancel()
-	return queryKeys(ctx, db, "SELECT id,name,endpoint,provider,status,disable_type,disabled_until,last_error_code,last_error_message,last_used_at,last_checked_at,character_count,character_limit,created_at,updated_at FROM deepl_keys ORDER BY id ASC")
+	return queryKeys(ctx, db, "SELECT id,name,endpoint,provider,status,disable_type,disabled_until,last_error_code,last_error_message,last_used_at,last_checked_at,character_count,character_limit,api_key_character_count,api_key_character_limit,created_at,updated_at FROM deepl_keys ORDER BY id ASC")
 }
 
 // GetAllKeysWithAuth 返回所有 key（含 auth_key），仅供内部使用（如用量查询），不暴露给 admin API。
@@ -395,10 +412,12 @@ func queryKeys(ctx context.Context, db *sql.DB, q string, args ...any) ([]models
 			LastUsedAt:       nullableInt64(m["last_used_at"]),
 			LastCheckedAt:    nullableInt64(m["last_checked_at"]),
 			// 用量列 0 是合法值（免费额度 0 / 已用 0），不能当 NULL 丢弃
-			CharacterCount: nullableInt64KeepZero(m["character_count"]),
-			CharacterLimit: nullableInt64KeepZero(m["character_limit"]),
-			CreatedAt:      int64Val(m["created_at"]),
-			UpdatedAt:      int64Val(m["updated_at"]),
+			CharacterCount:       nullableInt64KeepZero(m["character_count"]),
+			CharacterLimit:       nullableInt64KeepZero(m["character_limit"]),
+			APIKeyCharacterCount: nullableInt64KeepZero(m["api_key_character_count"]),
+			APIKeyCharacterLimit: nullableInt64KeepZero(m["api_key_character_limit"]),
+			CreatedAt:            int64Val(m["created_at"]),
+			UpdatedAt:            int64Val(m["updated_at"]),
 		}
 		if k.Provider == "" {
 			k.Provider = "deepl"
@@ -583,14 +602,30 @@ func DisableKeyPermanent(ctx context.Context, db *sql.DB, keyID int64, errorCode
 	return err
 }
 
-func UpdateUsageSnapshot(ctx context.Context, db *sql.DB, keyID int64, charCount, charLimit *int64, now int64) error {
+// UsageSnapshot contains the account and Key pairs returned by one usage request.
+// The service validates both pairs before saving; nil pairs are stored as NULL.
+type UsageSnapshot struct {
+	CharacterCount, CharacterLimit             *int64
+	APIKeyCharacterCount, APIKeyCharacterLimit *int64
+}
+
+// UpdateUsageSnapshot does not attach an older response to newer credentials or
+// overwrite a snapshot taken later. The returned bool reports a matching write.
+func UpdateUsageSnapshot(ctx context.Context, db *sql.DB, keyID int64, authKey, endpoint string, snapshot UsageSnapshot, sampledAt int64) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, OperationTimeout)
 	defer cancel()
-	_, err := exec(ctx, db,
-		"UPDATE deepl_keys SET character_count=?,character_limit=?,last_checked_at=?,updated_at=? WHERE id=?",
-		nullInt64(charCount), nullInt64(charLimit), now, now, keyID,
+	res, err := exec(ctx, db, `UPDATE deepl_keys SET character_count=?,character_limit=?,
+		api_key_character_count=?,api_key_character_limit=?,last_checked_at=?,updated_at=?
+		WHERE id=? AND auth_key=? AND endpoint=? AND (last_checked_at IS NULL OR last_checked_at<=?)`,
+		nullInt64(snapshot.CharacterCount), nullInt64(snapshot.CharacterLimit),
+		nullInt64(snapshot.APIKeyCharacterCount), nullInt64(snapshot.APIKeyCharacterLimit),
+		sampledAt, time.Now().UnixMilli(), keyID, authKey, endpoint, sampledAt,
 	)
-	return err
+	if err != nil {
+		return false, err
+	}
+	updated, err := res.RowsAffected()
+	return updated != 0, err
 }
 
 // --- helpers ---

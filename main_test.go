@@ -31,10 +31,7 @@ const (
 	testAdminToken   = "admin-token"
 )
 
-// fakeUpstream 模拟 DeepL 官方接口与 DeepLX 接口。
-//
-// /v2/translate 按请求里的 text 数量返回同样多条 translations，
-// 这样"deeplx 只返回一条"的错配就能被测试发现。
+// fakeUpstream 模拟 DeepL API。
 func fakeUpstream(t *testing.T) (*httptest.Server, *atomic.Int64, *atomic.Int64) {
 	t.Helper()
 	hits := new(atomic.Int64)
@@ -62,20 +59,6 @@ func fakeUpstream(t *testing.T) (*httptest.Server, *atomic.Int64, *atomic.Int64)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"translations": translations})
-	})
-
-	mux.HandleFunc("/translate", func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Text string `json:"text"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"code":        200,
-			"data":        "deeplx:" + req.Text,
-			"source_lang": "EN",
-			"method":      "fake",
-		})
 	})
 
 	mux.HandleFunc("/v2/usage", func(w http.ResponseWriter, r *http.Request) {
@@ -106,7 +89,7 @@ func newHarness(t *testing.T, ttlDays int) *harness {
 	return newHarnessWith(t, ttlDays, nil)
 }
 
-// newHarnessWith 允许测试在构造前改写配置（例如关掉 v1 兼容读取）。
+// newHarnessWith 允许测试在构造前改写配置。
 func newHarnessWith(t *testing.T, ttlDays int, mutate func(*config.Config)) *harness {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
@@ -240,35 +223,6 @@ func (h *harness) addKey(name, prov string) int64 {
 	return resp.ID
 }
 
-type adminKey struct {
-	ID   int64  `json:"id"`
-	Name string `json:"name"`
-}
-
-func (h *harness) listKeys() []adminKey {
-	h.t.Helper()
-	status, body := h.admin(http.MethodGet, "/admin/keys", nil)
-	if status != http.StatusOK {
-		h.t.Fatalf("list keys: status %d body %s", status, body)
-	}
-	var resp struct {
-		Keys []adminKey `json:"keys"`
-	}
-	if err := json.Unmarshal(body, &resp); err != nil {
-		h.t.Fatalf("decode list keys: %v (%s)", err, body)
-	}
-	return resp.Keys
-}
-
-func (h *harness) deleteAllKeys() {
-	h.t.Helper()
-	for _, k := range h.listKeys() {
-		if status, body := h.admin(http.MethodDelete, fmt.Sprintf("/admin/keys/%d", k.ID), nil); status != http.StatusOK {
-			h.t.Fatalf("delete key %d: status %d body %s", k.ID, status, body)
-		}
-	}
-}
-
 func translationTexts(t *testing.T, body []byte) []string {
 	t.Helper()
 	var resp struct {
@@ -331,62 +285,6 @@ func TestAdminKeySecretRequiresAdminAndIsNotInList(t *testing.T) {
 	assertStatus(t, status, http.StatusBadRequest, body)
 	status, body = h.admin(http.MethodGet, fmt.Sprintf("/admin/keys/%d/secret", id+1), nil)
 	assertStatus(t, status, http.StatusNotFound, body)
-}
-
-// --- 缓存键与 provider 路由 ---
-
-func TestDeepLXSingleTextRoundTrip(t *testing.T) {
-	h := newHarness(t, 1)
-	h.addKey("dx", "deeplx")
-
-	status, hdr, body := h.translateJSON(map[string]any{"text": "hello", "target_lang": "ZH"}, nil)
-	assertStatus(t, status, http.StatusOK, body)
-	if texts := translationTexts(t, body); len(texts) != 1 || texts[0] != "deeplx:hello" {
-		t.Fatalf("deeplx result = %q, want [deeplx:hello]", texts)
-	}
-	assertCacheStatus(t, hdr, "MISS")
-
-	status, hdr, body = h.translateJSON(map[string]any{"text": "hello", "target_lang": "ZH"}, nil)
-	assertStatus(t, status, http.StatusOK, body)
-	assertCacheStatus(t, hdr, "HIT")
-	if texts := translationTexts(t, body); len(texts) != 1 || texts[0] != "deeplx:hello" {
-		t.Fatalf("cached deeplx result = %q, want [deeplx:hello]", texts)
-	}
-}
-
-func TestDeepLXRejectsMultiTextWith503(t *testing.T) {
-	h := newHarness(t, 1)
-	h.addKey("dx", "deeplx")
-
-	status, _, body := h.translateJSON(map[string]any{"text": []string{"a", "b"}, "target_lang": "ZH"}, nil)
-	assertStatus(t, status, http.StatusServiceUnavailable, body)
-	if !strings.Contains(string(body), "deeplx") {
-		t.Fatalf("503 body should explain the deeplx limitation: %s", body)
-	}
-}
-
-// 这是缓存键缺 provider 维度时的真实故障：
-// deeplx 缓存的"单条 translation"会被官方 deepl 的请求原样重放。
-func TestProviderSwitchDoesNotReplayCache(t *testing.T) {
-	h := newHarness(t, 1)
-	h.addKey("dx", "deeplx")
-
-	status, _, body := h.translateJSON(map[string]any{"text": "hello", "target_lang": "ZH"}, nil)
-	assertStatus(t, status, http.StatusOK, body)
-	if texts := translationTexts(t, body); len(texts) != 1 || texts[0] != "deeplx:hello" {
-		t.Fatalf("seed result = %q, want [deeplx:hello]", texts)
-	}
-
-	h.deleteAllKeys()
-	h.addKey("dl", "deepl")
-
-	status, hdr, body := h.translateJSON(map[string]any{"text": "hello", "target_lang": "ZH"}, nil)
-	assertStatus(t, status, http.StatusOK, body)
-	texts := translationTexts(t, body)
-	if len(texts) != 1 || !strings.HasPrefix(texts[0], "deepl[") {
-		t.Fatalf("provider switch replayed the deeplx body: %q", texts)
-	}
-	assertCacheStatus(t, hdr, "MISS")
 }
 
 func TestMultiTextWithOfficialProvider(t *testing.T) {
@@ -521,7 +419,7 @@ func TestZeroTTLDisablesCacheEntirely(t *testing.T) {
 		key := service.BuildCacheKey(&models.CacheIdentity{
 			Text:       []string{"hello"},
 			TargetLang: "ZH",
-		}, "deepl")
+		})
 		now := time.Now().UnixMilli()
 		if err := database.UpsertCache(context.Background(), h.writeDB, &models.TranslateCache{
 			CacheKey:    key,
@@ -620,30 +518,6 @@ func TestAdminCacheListPreview(t *testing.T) {
 	}
 }
 
-// --- v1 旧缓存键兼容 ---
-
-// seedLegacyRow 用旧版算法算出缓存键并写入一行，
-// 模拟生产环境里升级前就已存在的那一万条缓存。
-func seedLegacyRow(t *testing.T, h *harness, identity *models.CacheIdentity, body string) string {
-	t.Helper()
-	key := service.BuildLegacyCacheKey(identity)
-	if key == "" {
-		t.Fatal("legacy key is empty")
-	}
-	now := time.Now().UnixMilli()
-	if err := database.UpsertCache(context.Background(), h.writeDB, &models.TranslateCache{
-		CacheKey:    key,
-		Body:        []byte(body),
-		HeadersJSON: `{"Content-Type":["application/json"]}`,
-		CreatedAt:   now,
-		ExpiresAt:   now + 3_600_000,
-	}); err != nil {
-		t.Fatalf("seed legacy row: %v", err)
-	}
-	return key
-}
-
-// countCacheRows 统计某键在表里的行数，用来验证迁移是否落库。
 func countCacheRows(t *testing.T, h *harness, key string) int {
 	t.Helper()
 	var n int
@@ -653,131 +527,6 @@ func countCacheRows(t *testing.T, h *harness, key string) int {
 		t.Fatalf("count rows: %v", err)
 	}
 	return n
-}
-
-// 升级后必须能直接命中旧行 —— 否则上线瞬间缓存归零，全量请求打上游。
-func TestLegacyCacheRowIsServedAndMigrated(t *testing.T) {
-	h := newHarness(t, 1)
-	h.addKey("dl", "deepl")
-
-	identity := &models.CacheIdentity{Text: []string{"hello"}, TargetLang: "ZH"}
-	legacyKey := seedLegacyRow(t, h, identity, `{"translations":[{"detected_source_language":"EN","text":"legacy-hit"}]}`)
-
-	payload := map[string]any{"text": "hello", "target_lang": "zh"}
-	status, hdr, body := h.translateJSON(payload, nil)
-	assertStatus(t, status, http.StatusOK, body)
-	assertCacheStatus(t, hdr, "HIT")
-
-	texts := translationTexts(t, body)
-	if len(texts) != 1 || texts[0] != "legacy-hit" {
-		t.Fatalf("upstream was called instead of serving the legacy row: %q", texts)
-	}
-
-	// 命中后应当把这一行就地迁移到新键，后续请求走新键。
-	newKey := service.BuildCacheKey(identity, "deepl")
-	if n := countCacheRows(t, h, newKey); n != 1 {
-		t.Fatalf("legacy row was not migrated to the v2 key, rows=%d", n)
-	}
-	// 旧行保留（回滚时旧二进制仍要能命中），只是不再续期。
-	if n := countCacheRows(t, h, legacyKey); n != 1 {
-		t.Fatalf("legacy row should be kept for rollback, rows=%d", n)
-	}
-
-	// 第二次请求来自 v2 键，内容仍是同一份译文。
-	status, hdr, body = h.translateJSON(payload, nil)
-	assertStatus(t, status, http.StatusOK, body)
-	assertCacheStatus(t, hdr, "HIT")
-	if texts := translationTexts(t, body); len(texts) != 1 || texts[0] != "legacy-hit" {
-		t.Fatalf("second request lost the migrated entry: %q", texts)
-	}
-}
-
-// 旧键没有 provider 维度：deeplx 产出的行恒定只有 1 条译文。
-// 把这样的行回放给需要 3 条译文的请求，就是一次结构错误的响应。
-func TestLegacyRowIgnoredWhenTranslationCountMismatches(t *testing.T) {
-	h := newHarness(t, 1)
-	h.addKey("dl", "deepl")
-
-	identity := &models.CacheIdentity{Text: []string{"a", "b", "c"}, TargetLang: "ZH"}
-	// 只塞 1 条译文，模拟"这一行其实是 deeplx 产出的"。
-	seedLegacyRow(t, h, identity, `{"translations":[{"text":"only-one"}]}`)
-
-	status, hdr, body := h.translateJSON(map[string]any{
-		"text":        []string{"a", "b", "c"},
-		"target_lang": "zh",
-	}, nil)
-	assertStatus(t, status, http.StatusOK, body)
-	assertCacheStatus(t, hdr, "MISS")
-
-	if texts := translationTexts(t, body); len(texts) != 3 {
-		t.Fatalf("expected 3 fresh translations, got %d: %q", len(texts), texts)
-	}
-}
-
-// v1 时代这三个参数是被静默丢弃的，旧行等价于"没带这些参数"。
-// 现在它们会被真实转发，因此必须跳过兼容读取，否则会把忽略指令的旧译文
-// 当成带指令的结果返回。
-func TestLegacyReadSkippedForV2OnlyParams(t *testing.T) {
-	h := newHarness(t, 1)
-	h.addKey("dl", "deepl")
-
-	identity := &models.CacheIdentity{Text: []string{"hello"}, TargetLang: "ZH"}
-	seedLegacyRow(t, h, identity, `{"translations":[{"text":"legacy-hit"}]}`)
-
-	status, hdr, body := h.translateJSON(map[string]any{
-		"text":                "hello",
-		"target_lang":         "zh",
-		"custom_instructions": "keep the tone casual",
-	}, nil)
-	assertStatus(t, status, http.StatusOK, body)
-	assertCacheStatus(t, hdr, "MISS")
-
-	if texts := translationTexts(t, body); len(texts) == 1 && texts[0] == "legacy-hit" {
-		t.Fatal("a row created while custom_instructions was silently dropped was replayed")
-	}
-}
-
-// 迁移完成后要能一键关掉兼容读取（省掉每次未命中的额外查询）。
-func TestLegacyReadCanBeDisabled(t *testing.T) {
-	h := newHarnessWith(t, 1, func(cfg *config.Config) {
-		cfg.Cache.LegacyKeyDisabled = true
-	})
-	h.addKey("dl", "deepl")
-
-	seedLegacyRow(t, h, &models.CacheIdentity{Text: []string{"hello"}, TargetLang: "ZH"},
-		`{"translations":[{"text":"legacy-hit"}]}`)
-
-	status, hdr, body := h.translateJSON(map[string]any{"text": "hello", "target_lang": "zh"}, nil)
-	assertStatus(t, status, http.StatusOK, body)
-	assertCacheStatus(t, hdr, "MISS")
-	if texts := translationTexts(t, body); len(texts) == 1 && texts[0] == "legacy-hit" {
-		t.Fatal("legacy_key_disabled=true still served a v1 row")
-	}
-}
-
-// 兼容读取不能反过来污染新键：新键命中时不应触发任何旧键查询。
-func TestV2HitDoesNotTouchLegacyPath(t *testing.T) {
-	h := newHarness(t, 1)
-	h.addKey("dl", "deepl")
-
-	payload := map[string]any{"text": "hello", "target_lang": "zh"}
-	status, hdr, body := h.translateJSON(payload, nil)
-	assertStatus(t, status, http.StatusOK, body)
-	assertCacheStatus(t, hdr, "MISS")
-
-	status, hdr, _ = h.translateJSON(payload, nil)
-	assertStatus(t, status, http.StatusOK, body)
-	assertCacheStatus(t, hdr, "HIT")
-
-	// 只有 v2 那一行，没有凭空多出 v1 行。
-	newKey := service.BuildCacheKey(&models.CacheIdentity{Text: []string{"hello"}, TargetLang: "ZH"}, "deepl")
-	if n := countCacheRows(t, h, newKey); n != 1 {
-		t.Fatalf("expected exactly 1 v2 row, got %d", n)
-	}
-	legacyKey := service.BuildLegacyCacheKey(&models.CacheIdentity{Text: []string{"hello"}, TargetLang: "ZH"})
-	if n := countCacheRows(t, h, legacyKey); n != 0 {
-		t.Fatalf("v2 hit must not create legacy rows, got %d", n)
-	}
 }
 
 // --- 缓存击穿保护 ---

@@ -96,13 +96,6 @@
             <label for="sCleanupRounds">最大清理轮数</label>
             <input id="sCleanupRounds" type="number" min="1" max="1000" inputmode="numeric" />
           </div>
-          <div class="field field-check">
-            <label class="check-label" for="sLegacyOff">
-              <input id="sLegacyOff" type="checkbox" />
-              停用 v1 旧缓存键兼容读取
-            </label>
-            <p class="field-hint">旧键行全部过期后可勾选，省掉一次额外查询</p>
-          </div>
         </fieldset>
 
         <fieldset class="settings-group settings-group-webhook">
@@ -241,10 +234,17 @@
     <main id="main" tabindex="-1">
       <section class="panel quota-summary">
         <div class="quota-summary-reading">
-          <h2 class="panel-title">已启用 Key · 剩余额度</h2>
+          <h2 class="panel-title">Key 字符额度</h2>
+          <p class="quota-summary-scope">Key 级剩余</p>
           <p class="quota-summary-value"><strong id="quotaValue">加载中…</strong> <span id="quotaUnit" hidden>字符</span></p>
+          <p id="quotaNote" class="quota-summary-note">仅显示所选 Key 的最近快照，不跨 Key 加总。</p>
         </div>
-        <p id="quotaNote" class="quota-summary-note">按最近获取的用量计算</p>
+        <div class="field quota-summary-picker">
+          <label for="quotaKey">已启用的 Key</label>
+          <select id="quotaKey" disabled>
+            <option value="">等待 Key 列表</option>
+          </select>
+        </div>
       </section>
 
       <section class="panel" aria-labelledby="addTitle">
@@ -274,13 +274,6 @@
                    autocomplete="off" spellcheck="false" hidden aria-label="自定义 Endpoint" />
           </div>
           <div class="field">
-            <label for="fProvider">Provider</label>
-            <select id="fProvider" name="provider">
-              <option value="deepl">deepl</option>
-              <option value="deeplx">deeplx</option>
-            </select>
-          </div>
-          <div class="field">
             <label for="fQuota">配额周期</label>
             <select id="fQuota" name="quota_period">
               <option value="auto" selected>自动（按用量上限）</option>
@@ -302,7 +295,7 @@
         </div>
         <div class="table-wrap">
           <table class="data-table">
-            <caption class="visually-hidden">DeepL Key 列表：名称与 Endpoint 可直接编辑，可查看、测试、停用或删除</caption>
+            <caption class="visually-hidden">DeepL Key 列表：受支持的记录可编辑、查看、测试、启停或删除；不再支持的记录仅可删除</caption>
             <thead>
               <tr>
                 <th scope="col">ID</th>

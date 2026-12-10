@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -149,8 +148,8 @@ func authKeyHint(authKey string) string {
 
 // siteTypeOf 把 endpoint 归类成前端可读的站点类型。
 func siteTypeOf(k models.DeeplKey) string {
-	if k.Provider == "deeplx" {
-		return "deeplx"
+	if !provider.IsSupported(k.Provider) {
+		return "unsupported"
 	}
 	e := strings.ToLower(strings.TrimSpace(k.Endpoint))
 	switch {
@@ -213,24 +212,24 @@ func handleAdminKeyCreate(kr *service.Keyring) gin.HandlerFunc {
 			return
 		}
 
+		if !provider.IsSupported(body.Provider) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "仅支持 DeepL API，不再支持此上游类型"})
+			return
+		}
+
 		// endpoint 留空或填 auto 时，按 auth_key 后缀识别站点。
 		if provider.IsAutoEndpoint(body.Endpoint) {
-			ep, prov, ok := resolveEndpoint(body.AuthKey)
+			ep, _, ok := resolveEndpoint(body.AuthKey)
 			if !ok {
 				c.JSON(http.StatusBadRequest, gin.H{"error": "无法从 auth_key 识别站点：请填写完整 endpoint，或使用以 :fx / :dp 结尾的 key"})
 				return
 			}
 			body.Endpoint = ep
-			if strings.TrimSpace(body.Provider) == "" {
-				body.Provider = prov
-			}
 		}
 		if !validateEndpoint(body.Endpoint) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "endpoint must be a http(s) URL"})
 			return
 		}
-		// cmp.Or 取第一个非零值，等价于 "空则默认 deepl"。
-		body.Provider = cmp.Or(strings.TrimSpace(body.Provider), "deepl")
 		quotaPeriod, ok := normalizeQuotaPeriod(body.QuotaPeriod)
 		if !ok {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "quota_period must be auto, monthly or yearly"})
@@ -301,11 +300,16 @@ func handleAdminKeyUpdate(kr *service.Keyring) gin.HandlerFunc {
 			quotaPtr,
 			nullableStrBody(body, "status"),
 		)
-		if err != nil {
+		switch {
+		case errors.Is(err, provider.ErrUnsupportedProvider):
+			c.JSON(http.StatusBadRequest, gin.H{"error": "此上游类型已不受支持；请新建 DeepL Key"})
+		case errors.Is(err, sql.ErrNoRows):
+			c.JSON(http.StatusNotFound, gin.H{"error": "Key not found"})
+		case err != nil:
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-			return
+		default:
+			c.JSON(http.StatusOK, gin.H{"ok": true})
 		}
-		c.JSON(http.StatusOK, gin.H{"ok": true})
 	}
 }
 
@@ -337,6 +341,10 @@ func handleAdminKeyTest(kr *service.Keyring) gin.HandlerFunc {
 		defer cancel()
 		res, err := kr.TestKey(ctx, id)
 		if err != nil {
+			if errors.Is(err, provider.ErrUnsupportedProvider) {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "此上游类型已不受支持，无法测试"})
+				return
+			}
 			if errors.Is(err, sql.ErrNoRows) {
 				c.JSON(http.StatusNotFound, gin.H{"error": "Key not found"})
 				return
@@ -348,9 +356,15 @@ func handleAdminKeyTest(kr *service.Keyring) gin.HandlerFunc {
 	}
 }
 
+// Stop a long batch before the server write deadline and the dashboard timeout,
+// so the client can still receive the completed and unattempted results.
+const usageRefreshBatchTimeout = 45 * time.Second
+
 func handleUsageRefresh(kr *service.Keyring) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		results := kr.RefreshUsage(c.Request.Context())
+		ctx, cancel := context.WithTimeout(c.Request.Context(), usageRefreshBatchTimeout)
+		defer cancel()
+		results := kr.RefreshUsage(ctx)
 		c.JSON(http.StatusOK, gin.H{"results": results})
 	}
 }

@@ -69,7 +69,7 @@ func TestCanceledDatabaseOperations(t *testing.T) {
 		"keys":       func() error { _, err := GetActiveKeys(ctx, db); return err },
 		"key update": func() error { return UpdateKey(ctx, db, 1, nil, nil, nil, nil, nil, nil) },
 		"disable":    func() error { return DisableKeyPermanent(ctx, db, 1, "", "", 1) },
-		"usage":      func() error { return UpdateUsageSnapshot(ctx, db, 1, nil, nil, 1) },
+		"usage":      func() error { _, err := UpdateUsageSnapshot(ctx, db, 1, "", "", UsageSnapshot{}, 1); return err },
 		"cache read": func() error { _, err := GetCacheByKey(ctx, db, "k", 1); return err },
 		"cache list": func() error { _, _, err := ListCacheEntries(ctx, db, 1, 0); return err },
 		"cleanup":    func() error { return CleanExpiredCache(ctx, db, 1, 2) },

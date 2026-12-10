@@ -83,15 +83,14 @@ func TestImportLegacyWebhook(t *testing.T) {
 	}
 }
 
-func TestImportLegacyCacheKeySetting(t *testing.T) {
+func TestImportLegacyConfigIgnoresRetiredCacheSetting(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		yaml     string
-		disabled bool
+		name string
+		yaml string
 	}{
 		{name: "omitted", yaml: "cache:\n  ttl_days: 2\n"},
 		{name: "false", yaml: "cache:\n  ttl_days: 2\n  legacy_key_disabled: false\n"},
-		{name: "true", yaml: "cache:\n  ttl_days: 2\n  legacy_key_disabled: true\n", disabled: true},
+		{name: "true", yaml: "cache:\n  ttl_days: 2\n  legacy_key_disabled: true\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "config.yaml")
@@ -102,8 +101,8 @@ func TestImportLegacyCacheKeySetting(t *testing.T) {
 			if err != nil || !ok {
 				t.Fatalf("ImportLegacy: ok=%v err=%v", ok, err)
 			}
-			if cfg.Cache.LegacyKeyDisabled != tc.disabled || cfg.Cache.TTLDays != 2 {
-				t.Fatalf("cache = %+v; want legacy_key_disabled=%v, ttl_days=2", cfg.Cache, tc.disabled)
+			if cfg.Cache.TTLDays != 2 {
+				t.Fatalf("cache = %+v; want ttl_days=2", cfg.Cache)
 			}
 		})
 	}

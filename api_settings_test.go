@@ -174,6 +174,30 @@ func TestAdminSettingsValidation(t *testing.T) {
 	}
 }
 
+func TestAdminSettingsCannotEnableRetiredCache(t *testing.T) {
+	h := newHarness(t, 1)
+	const field = "legacy_key_disabled"
+	status, body := h.admin(http.MethodPut, "/admin/settings", map[string]string{field: "false"})
+	assertStatus(t, status, http.StatusBadRequest, body)
+	status, body = h.admin(http.MethodPut, "/admin/settings", map[string]string{field: "true"})
+	assertStatus(t, status, http.StatusOK, body)
+	status, body = h.admin(http.MethodGet, "/admin/settings", nil)
+	assertStatus(t, status, http.StatusOK, body)
+	var resp struct {
+		Settings  map[string]json.RawMessage `json:"settings"`
+		Overrides map[string]string          `json:"overrides"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(resp.Settings[field]); got != "true" {
+		t.Fatalf("legacy key compatibility disabled = %s, want true", got)
+	}
+	if _, ok := resp.Overrides[service.SettingLegacyKeyOff]; ok {
+		t.Fatal("retired setting was saved as an editable override")
+	}
+}
+
 func TestAdminSettingsOmitsServiceFields(t *testing.T) {
 	h := newHarness(t, 1)
 	for _, method := range []string{http.MethodGet, http.MethodPut} {

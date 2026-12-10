@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"deepl-proxy/database"
@@ -36,6 +37,7 @@ func newAdminKeysRouter(t *testing.T) (*gin.Engine, *service.Keyring) {
 	r.POST("/keys", handleAdminKeyCreate(kr))
 	r.PUT("/keys/:id", handleAdminKeyUpdate(kr))
 	r.POST("/keys/:id/test", handleAdminKeyTest(kr))
+	r.POST("/usage-refresh", handleUsageRefresh(kr))
 	return r, kr
 }
 
@@ -232,5 +234,117 @@ func TestAdminKeyTestEndpoint(t *testing.T) {
 				t.Fatalf("status after test = %v, want active", got)
 			}
 		})
+	}
+}
+
+func TestAdminUsageRefreshWithoutActiveKeys(t *testing.T) {
+	r, _ := newAdminKeysRouter(t)
+	w, out := doJSON(t, r, http.MethodPost, "/usage-refresh", nil)
+	if results, ok := out["results"].([]any); w.Code != http.StatusOK || !ok || len(results) != 0 {
+		t.Fatalf("no active Keys: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestAdminUsageRefreshPersistsOnlyCompleteCurrentPairs(t *testing.T) {
+	r, kr := newAdminKeysRouter(t)
+	var changed atomic.Bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !changed.Load() {
+			_, _ = fmt.Fprint(w, `{"character_count":30,"character_limit":100,"api_key_character_count":5,"api_key_character_limit":20}`)
+			return
+		}
+		switch r.Header.Get("Authorization") {
+		case "DeepL-Auth-Key valid":
+			_, _ = fmt.Fprint(w, `{"character_count":"malformed","character_limit":100,"api_key_character_count":0,"api_key_character_limit":10}`)
+		case "DeepL-Auth-Key incomplete":
+			_, _ = fmt.Fprint(w, `{"character_count":7,"api_key_character_count":-1,"api_key_character_limit":10}`)
+		case "DeepL-Auth-Key forbidden":
+			http.Error(w, "not authorized", http.StatusForbidden)
+		case "DeepL-Auth-Key invalid":
+			_, _ = fmt.Fprint(w, `{`)
+		default:
+			http.Error(w, "unexpected credential", http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	var ids []int64
+	for _, key := range []string{"valid", "incomplete", "forbidden", "invalid"} {
+		// Duplicate display names require the stable ID to match refresh outcomes.
+		id, err := database.InsertKey(t.Context(), kr.WriteDB(), "shared name", key, upstream.URL, "deepl", "monthly")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	refresh := func() []service.UsageRefreshResult {
+		t.Helper()
+		w, _ := doJSON(t, r, http.MethodPost, "/usage-refresh", nil)
+		var body struct{ Results []service.UsageRefreshResult }
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || w.Code != http.StatusOK || len(body.Results) != len(ids) {
+			t.Fatalf("refresh: %d %s (%v)", w.Code, w.Body, err)
+		}
+		for i, result := range body.Results {
+			if result.KeyID != ids[i] || result.KeyName != "shared name" {
+				t.Fatalf("result %d: id/name mismatch: %+v", i, result)
+			}
+		}
+		return body.Results
+	}
+	for _, result := range refresh() {
+		if !result.Ok || !result.Updated || len(result.Data) != 4 {
+			t.Fatalf("first refresh: %+v", result)
+		}
+	}
+	before := listKeys(t, r)
+	changed.Store(true)
+	got := refresh()
+	if !got[0].Ok || !got[0].Updated || len(got[0].Data) != 2 || got[0].Data["api_key_character_count"] != float64(0) {
+		t.Fatalf("complete Key pair should be saved on its own: %+v", got[0])
+	}
+	if !got[1].Ok || got[1].Updated || got[1].Error == "" || len(got[1].Data) != 0 {
+		t.Fatalf("HTTP success without complete data must not count as updated: %+v", got[1])
+	}
+	if got[2].Ok || got[2].Updated || got[2].Status != http.StatusForbidden || got[3].Ok || got[3].Updated || got[3].Status != http.StatusOK || got[3].Error == "" {
+		t.Fatalf("failed response marked as updated: %+v", got)
+	}
+	after := listKeys(t, r)
+	if after[0]["character_count"] != nil || after[0]["character_limit"] != nil || after[0]["api_key_character_count"] != float64(0) || after[0]["api_key_character_limit"] != float64(10) {
+		t.Fatal("Key-only snapshot mixed old account fields or lost new Key fields")
+	}
+	for i := 1; i < len(after); i++ {
+		for _, field := range []string{"last_checked_at", "character_count", "character_limit", "api_key_character_count", "api_key_character_limit"} {
+			if after[i][field] != before[i][field] {
+				t.Fatalf("refresh failure at index %d changed %s", i, field)
+			}
+		}
+	}
+	if after[2]["status"] != "dead" {
+		t.Fatal("non-JSON 403 did not trigger the usual breaker")
+	}
+}
+
+func TestAdminUsageRefreshMarksUnattemptedKeys(t *testing.T) {
+	r, kr := newAdminKeysRouter(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		cancel()
+	}))
+	t.Cleanup(upstream.Close)
+	for _, name := range []string{"attempted", "not attempted"} {
+		if _, err := database.InsertKey(t.Context(), kr.WriteDB(), name, name, upstream.URL, "deepl", "auto"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodPost, "/usage-refresh", nil))
+	var body struct{ Results []service.UsageRefreshResult }
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || w.Code != http.StatusOK || len(body.Results) != 2 {
+		t.Fatalf("refresh: %d %s (%v)", w.Code, w.Body, err)
+	}
+	if hits.Load() != 1 || body.Results[0].Skipped != "" || body.Results[0].Updated || body.Results[1].Skipped != "canceled" || body.Results[1].Updated {
+		t.Fatalf("unexpected canceled results: %+v, upstream hits=%d", body.Results, hits.Load())
 	}
 }

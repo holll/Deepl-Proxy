@@ -31,7 +31,7 @@ const (
 	SettingCleanupInterval  = "cache.cleanup_interval"
 	SettingCleanupBatch     = "cache.cleanup_batch_size"
 	SettingCleanupMaxRounds = "cache.cleanup_max_rounds"
-	SettingLegacyKeyOff     = "cache.legacy_key_disabled"
+	SettingLegacyKeyOff     = "cache.legacy_key_disabled" // retired; only used to hide the old persisted override
 
 	// webhook 覆盖项的存储前缀；对外 API 仍用不带前缀的 webhook.xxx 字段名。
 	webhookPrefix = "webhook."
@@ -52,7 +52,6 @@ func SettingKeys() []string {
 		SettingCleanupInterval,
 		SettingCleanupBatch,
 		SettingCleanupMaxRounds,
-		SettingLegacyKeyOff,
 	}
 	for _, k := range WebhookSettingKeys() {
 		out = append(out, webhookPrefix+k)
@@ -351,9 +350,6 @@ func resolveSettings(base *config.Config, overrides map[string]string) *config.C
 	if n, err := strconv.Atoi(get(SettingCleanupMaxRounds)); err == nil && n > 0 {
 		cfg.Cache.CleanupMaxRounds = n
 	}
-	if v := get(SettingLegacyKeyOff); v != "" {
-		cfg.Cache.LegacyKeyDisabled = parseBool(v)
-	}
 
 	webhookOverrides := make(map[string]string)
 	for k, v := range overrides {
@@ -410,7 +406,6 @@ func overridesFromConfig(cfg *config.Config) map[string]string {
 		SettingCleanupInterval:  strconv.Itoa(cfg.Cache.CleanupInterval),
 		SettingCleanupBatch:     strconv.Itoa(cfg.Cache.CleanupBatchSize),
 		SettingCleanupMaxRounds: strconv.Itoa(cfg.Cache.CleanupMaxRounds),
-		SettingLegacyKeyOff:     boolString(cfg.Cache.LegacyKeyDisabled),
 	}
 	pairs := [][2]string{
 		{WebhookSettingEnabled, boolString(cfg.Webhook.Enabled)},

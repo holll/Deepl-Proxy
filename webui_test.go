@@ -58,6 +58,16 @@ func TestWebuiSecurityBaseline(t *testing.T) {
 	}
 }
 
+func TestWebuiQuotaPicker(t *testing.T) {
+	html := readWebuiFile(t, "index.html")
+	if !strings.Contains(html, `<label for="quotaKey">已启用的 Key</label>`) || !strings.Contains(html, `<select id="quotaKey" disabled>`) {
+		t.Error("额度面板需要有可见标签的原生 Key 选择器，在列表就绪前禁用")
+	}
+	if strings.Contains(html, "已启用 Key · 剩余额度") {
+		t.Error("额度面板不应再显示跨 Key 合计标题")
+	}
+}
+
 func TestWebuiAccessibilityBaseline(t *testing.T) {
 	html := readWebuiFile(t, "index.html")
 	css := readWebuiFile(t, "style.css")

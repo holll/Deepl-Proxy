@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 )
@@ -28,46 +27,29 @@ type TranslateResult struct {
 
 // UsageInfo 用量信息
 type UsageInfo struct {
-	CharacterCount *int64 `json:"character_count"`
-	CharacterLimit *int64 `json:"character_limit"`
-	Ok             bool
-	Status         int
-	Text           string
-	RetryAfter     string `json:"-"`
+	CharacterCount       *int64 `json:"character_count"`
+	CharacterLimit       *int64 `json:"character_limit"`
+	APIKeyCharacterCount *int64 `json:"api_key_character_count,omitempty"`
+	APIKeyCharacterLimit *int64 `json:"api_key_character_limit,omitempty"`
+	Ok                   bool
+	Status               int
+	Text                 string
+	RetryAfter           string `json:"-"`
 }
 
-// TranslateRequest 归一化的翻译请求
+// TranslateRequest 包含向 DeepL 兼容 API 发送的表单。
 type TranslateRequest struct {
-	Text       []string
-	TargetLang string
-	SourceLang string
-	FormParams string // form-urlencoded body string (DeepL format)
-	JSONBody   []byte // JSON body (DeepLX format)
-	Extra      map[string]string
-
-	// Tag handling（用于 DeepLX 提供商，DeepL 走 FormParams 已包含）
-	TagHandling      string
-	NonSplittingTags []string
-	SplittingTags    []string
-	IgnoreTags       []string
+	FormParams string
 }
 
-// Provider 上游翻译服务接口
-type Provider interface {
-	Name() string
-	Translate(ctx context.Context, endpoint, authKey string, req *TranslateRequest) (*TranslateResult, error)
-	FetchUsage(ctx context.Context, endpoint, authKey string) (*UsageInfo, error)
-	SupportsUsage() bool
-}
+// ErrUnsupportedProvider indicates a key that cannot be used by this version.
+var ErrUnsupportedProvider = errors.New("only DeepL-compatible API providers are supported")
 
-// DetectProvider 根据 provider 字段获取实例
-func DetectProvider(provider string) Provider {
-	switch strings.ToLower(provider) {
-	case "deeplx":
-		return &DeepLX{}
-	default:
-		return &DeepL{}
-	}
+// IsSupported reports whether a stored provider may be used with the DeepL API.
+// Empty is the historical default; unknown names must not fall through to DeepL.
+func IsSupported(name string) bool {
+	name = strings.TrimSpace(name)
+	return name == "" || strings.EqualFold(name, "deepl")
 }
 
 // DetectSiteType 根据 endpoint 判断 DeepL 站点类型
@@ -82,15 +64,28 @@ func DetectSiteType(endpoint string) string {
 // parseUsageResponse 解析 DeepL usage 响应
 func parseUsageResponse(body []byte) (*UsageInfo, error) {
 	var resp struct {
-		CharacterCount *int64 `json:"character_count"`
-		CharacterLimit *int64 `json:"character_limit"`
+		CharacterCount       json.RawMessage `json:"character_count"`
+		CharacterLimit       json.RawMessage `json:"character_limit"`
+		APIKeyCharacterCount json.RawMessage `json:"api_key_character_count"`
+		APIKeyCharacterLimit json.RawMessage `json:"api_key_character_limit"`
 	}
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return nil, err
 	}
+	// A malformed field in one group must not prevent the other group from
+	// being saved. An absent, malformed or negative count is unknown, not zero.
+	characterValue := func(raw json.RawMessage) *int64 {
+		var value *int64
+		if err := json.Unmarshal(raw, &value); err != nil || value == nil || *value < 0 {
+			return nil
+		}
+		return value
+	}
 	return &UsageInfo{
-		CharacterCount: resp.CharacterCount,
-		CharacterLimit: resp.CharacterLimit,
+		CharacterCount:       characterValue(resp.CharacterCount),
+		CharacterLimit:       characterValue(resp.CharacterLimit),
+		APIKeyCharacterCount: characterValue(resp.APIKeyCharacterCount),
+		APIKeyCharacterLimit: characterValue(resp.APIKeyCharacterLimit),
 	}, nil
 }
 
@@ -102,7 +97,7 @@ func ClassifyError(statusCode int, body, siteType string) string {
 	}
 	content := strings.ToLower(body)
 	if statusCode == 456 || strings.Contains(content, "quota exceeded") || strings.Contains(content, "character quota") {
-		if siteType == "deepl_pro" || siteType == "deeplx" {
+		if siteType == "deepl_pro" {
 			return "permanent"
 		}
 		return "monthly"
@@ -134,21 +129,13 @@ var httpClient = &http.Client{
 	},
 }
 
-// doPost helper
-func doPost(ctx context.Context, urlStr, authHeader, contentType string, body []byte, headers map[string]string) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, urlStr, bytes.NewReader(body))
+func doPost(ctx context.Context, urlStr, authHeader, form string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, urlStr, strings.NewReader(form))
 	if err != nil {
 		return nil, err
 	}
-	if authHeader != "" {
-		req.Header.Set("Authorization", authHeader)
-	}
-	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
-	}
-	for k, v := range headers {
-		req.Header.Set(k, v)
-	}
+	req.Header.Set("Authorization", authHeader)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	return httpClient.Do(req)
 }
 
@@ -162,42 +149,6 @@ func doGet(ctx context.Context, urlStr, authHeader string) (*http.Response, erro
 		req.Header.Set("Authorization", authHeader)
 	}
 	return httpClient.Do(req)
-}
-
-// deepLCompatTranslate 将翻译结果转为 DeepL 兼容格式
-func deepLCompatTranslate(text, sourceLang string) []byte {
-	detected := sourceLang
-	if detected == "" {
-		detected = "EN"
-	}
-	resp := map[string]any{
-		"translations": []map[string]any{
-			{
-				"detected_source_language": detected,
-				"text":                     text,
-			},
-		},
-	}
-	b, _ := json.Marshal(resp)
-	return b
-}
-
-// BuildDeepLForm  构建 DeepL form-urlencoded body
-func BuildDeepLForm(texts []string, targetLang, sourceLang string, extra url.Values) string {
-	form := url.Values{}
-	for _, t := range texts {
-		form.Add("text", t)
-	}
-	form.Set("target_lang", strings.ToUpper(targetLang))
-	if sourceLang != "" {
-		form.Set("source_lang", strings.ToUpper(sourceLang))
-	}
-	for k, vs := range extra {
-		for _, v := range vs {
-			form.Add(k, v)
-		}
-	}
-	return form.Encode()
 }
 
 // readBody helper

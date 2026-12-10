@@ -245,3 +245,90 @@ func TestKeyLifecycle(t *testing.T) {
 		t.Fatalf("key was not deleted: %+v", keys)
 	}
 }
+
+func TestUsageSnapshotCredentialAndTimeGuards(t *testing.T) {
+	writeDB, readDB := newTestDB(t)
+	ctx := t.Context()
+	const originalEndpoint = "https://api.deepl.com"
+	id, err := InsertKey(ctx, writeDB, "key", "first", originalEndpoint, "deepl", "auto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := UsageSnapshot{new(int64(42)), new(int64(100)), new(int64(0)), new(int64(20))}
+	save := func(auth, endpoint string, at int64, want bool) {
+		t.Helper()
+		if updated, err := UpdateUsageSnapshot(ctx, writeDB, id, auth, endpoint, snapshot, at); err != nil || updated != want {
+			t.Fatalf("sample %d: updated=%v err=%v, want updated=%v", at, updated, err, want)
+		}
+	}
+	read := func() models.DeeplKey {
+		t.Helper()
+		keys, err := GetAllKeys(ctx, readDB)
+		if err != nil || len(keys) != 1 {
+			t.Fatalf("GetAllKeys: len=%d err=%v", len(keys), err)
+		}
+		return keys[0]
+	}
+	checkCleared := func() {
+		t.Helper()
+		k := read()
+		if k.LastCheckedAt != nil || k.CharacterCount != nil || k.CharacterLimit != nil || k.APIKeyCharacterCount != nil || k.APIKeyCharacterLimit != nil {
+			t.Fatal("credential mutation did not clear all snapshot fields")
+		}
+	}
+	save("first", originalEndpoint, 20, true)
+	save("first", originalEndpoint, 19, false)
+	if err := UpdateKey(ctx, writeDB, id, new("renamed"), new("first"), new(originalEndpoint), nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	k := read()
+	if k.Name != "renamed" || k.LastCheckedAt == nil || *k.LastCheckedAt != 20 || k.APIKeyCharacterCount == nil || *k.APIKeyCharacterCount != 0 {
+		t.Fatal("unchanged credentials or older sample lost the saved snapshot")
+	}
+	if err := UpdateKey(ctx, writeDB, id, nil, new("second"), nil, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	save("first", originalEndpoint, 21, false)
+	checkCleared()
+	save("second", originalEndpoint, 22, true)
+	if err := UpdateKey(ctx, writeDB, id, nil, nil, new("https://api-free.deepl.com"), nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	save("second", originalEndpoint, 23, false)
+	checkCleared()
+	save("second", "https://api-free.deepl.com", 24, true)
+	if err := DeleteKey(ctx, writeDB, id); err != nil {
+		t.Fatal(err)
+	}
+	save("second", "https://api-free.deepl.com", 25, false)
+}
+
+func TestMigrateLegacyKeyUsageColumns(t *testing.T) {
+	writeDB, readDB := newTestDB(t)
+	ctx := t.Context()
+	id, err := InsertKey(ctx, writeDB, "old key", "secret", "https://api.deepl.com", "deepl", "auto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		"ALTER TABLE deepl_keys DROP COLUMN api_key_character_count",
+		"ALTER TABLE deepl_keys DROP COLUMN api_key_character_limit",
+		"UPDATE deepl_keys SET character_count=9,character_limit=100,last_checked_at=123",
+	} {
+		if _, err := writeDB.ExecContext(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err := migrate(ctx, writeDB); err != nil {
+			t.Fatal(err)
+		}
+	}
+	k, err := GetKeyByID(ctx, readDB, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k.CharacterCount == nil || *k.CharacterCount != 9 || k.CharacterLimit == nil || *k.CharacterLimit != 100 || k.LastCheckedAt == nil || *k.LastCheckedAt != 123 || k.APIKeyCharacterCount != nil || k.APIKeyCharacterLimit != nil {
+		t.Fatal("migration changed legacy snapshot or fabricated Key-level usage")
+	}
+}

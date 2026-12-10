@@ -15,28 +15,9 @@ func baseIdentity() *models.CacheIdentity {
 	}
 }
 
-func TestProviderClass(t *testing.T) {
-	cases := map[string]string{
-		"deepl":           "deepl",
-		"deeplx":          "deeplx",
-		"DeepLX":          "deeplx",
-		"  deeplx  ":      "deeplx",
-		"DEEPL":           "deepl",
-		"":                "deepl",
-		"something-else":  "deepl",
-		"deepl_pro":       "deepl",
-		"deeplx-unstable": "deepl",
-	}
-	for in, want := range cases {
-		if got := ProviderClass(in); got != want {
-			t.Errorf("ProviderClass(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
-
 func TestBuildCacheKeyIsDeterministicHex(t *testing.T) {
-	a := BuildCacheKey(baseIdentity(), "deepl")
-	b := BuildCacheKey(baseIdentity(), "deepl")
+	a := BuildCacheKey(baseIdentity())
+	b := BuildCacheKey(baseIdentity())
 	if a != b {
 		t.Fatalf("key is not deterministic: %q vs %q", a, b)
 	}
@@ -48,11 +29,17 @@ func TestBuildCacheKeyIsDeterministicHex(t *testing.T) {
 	}
 }
 
-// 这是本次修复的核心：同一个内容在 deepl 与 deeplx 下必须是两个键。
-// 否则 deeplx 返回的"单条 translation"会被回放给官方 deepl 的请求。
-func TestBuildCacheKeySeparatesProviderClass(t *testing.T) {
-	if BuildCacheKey(baseIdentity(), "deepl") == BuildCacheKey(baseIdentity(), "deeplx") {
-		t.Fatal("deepl and deeplx share a cache key")
+func TestBuildCacheKeyMatchesOfficialV2Golden(t *testing.T) {
+	id := &models.CacheIdentity{
+		Text: []string{" a\n世 ", "e\u0301"}, TargetLang: " zh-hans ", SourceLang: " en ",
+		Formality: " prefer_more ", GlossaryID: " G ", Context: " 每行\n ", ModelType: " quality_optimized ",
+		SplitSentences: " nonewlines ", PreserveFormatting: " 1 ", TagHandling: " xml ", OutlineDetection: " 0 ",
+		CustomInstructions: " say hi ", TagHandlingVersion: " v2 ", ShowBilledCharacters: " true ",
+		NonSplittingTags: []string{" z ", "a", "", "a"}, SplittingTags: []string{"p", " h "}, IgnoreTags: []string{" avoid "},
+	}
+	const want = "ae604088a2aa7e5e8b5c57644d43718454929c26d0a9af7fc66e3cf0a798a115"
+	if got := BuildCacheKey(id); got != want {
+		t.Fatalf("official v2 key = %q, want %q", got, want)
 	}
 }
 
@@ -63,14 +50,14 @@ func TestBuildCacheKeyTextBoundaryIsUnambiguous(t *testing.T) {
 	a.Text = []string{"ab", "c"}
 	b := baseIdentity()
 	b.Text = []string{"a", "bc"}
-	if BuildCacheKey(a, "deepl") == BuildCacheKey(b, "deepl") {
+	if BuildCacheKey(a) == BuildCacheKey(b) {
 		t.Fatal("text list boundary is ambiguous: [ab c] and [a bc] collide")
 	}
 
 	// 数量不同也不能碰撞
 	c := baseIdentity()
 	c.Text = []string{"abc"}
-	if BuildCacheKey(a, "deepl") == BuildCacheKey(c, "deepl") {
+	if BuildCacheKey(a) == BuildCacheKey(c) {
 		t.Fatal("text count is not part of the key")
 	}
 }
@@ -85,14 +72,14 @@ func TestBuildCacheKeyFieldBoundaryIsUnambiguous(t *testing.T) {
 	b.GlossaryID = "xy"
 	b.Context = ""
 
-	if BuildCacheKey(a, "deepl") == BuildCacheKey(b, "deepl") {
+	if BuildCacheKey(a) == BuildCacheKey(b) {
 		t.Fatal("adjacent fields are ambiguous: glossary=x/context=y collides with glossary=xy/context=")
 	}
 
 	// 值为空与值形似"长度前缀"都要区分得开
 	c := baseIdentity()
 	c.Context = "1:a"
-	if BuildCacheKey(a, "deepl") == BuildCacheKey(c, "deepl") {
+	if BuildCacheKey(a) == BuildCacheKey(c) {
 		t.Fatal("field value that looks like a length prefix collides")
 	}
 }
@@ -111,11 +98,11 @@ func TestBuildCacheKeyTagListsAreSetSemantics(t *testing.T) {
 	withEmpty := baseIdentity()
 	withEmpty.NonSplittingTags = []string{"", "a", "b", "  "}
 
-	want := BuildCacheKey(ordered, "deepl")
+	want := BuildCacheKey(ordered)
 	for name, got := range map[string]string{
-		"reordered":  BuildCacheKey(reordered, "deepl"),
-		"duplicated": BuildCacheKey(dup, "deepl"),
-		"with empty": BuildCacheKey(withEmpty, "deepl"),
+		"reordered":  BuildCacheKey(reordered),
+		"duplicated": BuildCacheKey(dup),
+		"with empty": BuildCacheKey(withEmpty),
 	} {
 		if got != want {
 			t.Errorf("%s tag list produced a different key", name)
@@ -125,7 +112,7 @@ func TestBuildCacheKeyTagListsAreSetSemantics(t *testing.T) {
 	// 但内容真正不同必须换键
 	different := baseIdentity()
 	different.NonSplittingTags = []string{"a"}
-	if BuildCacheKey(different, "deepl") == want {
+	if BuildCacheKey(different) == want {
 		t.Error("different tag sets share a key")
 	}
 }
@@ -136,7 +123,7 @@ func TestBuildCacheKeyNormalizesLanguageCase(t *testing.T) {
 	upper := baseIdentity()
 	upper.TargetLang = " ZH "
 
-	if BuildCacheKey(lower, "deepl") != BuildCacheKey(upper, "deepl") {
+	if BuildCacheKey(lower) != BuildCacheKey(upper) {
 		t.Fatal("language should be case/space insensitive")
 	}
 }
@@ -150,18 +137,18 @@ func TestBuildCacheKeyDoesNotNormalizeText(t *testing.T) {
 	c := baseIdentity()
 	c.Text = []string{" hello world"} // 多一个前导空格
 
-	ka := BuildCacheKey(a, "deepl")
-	if ka == BuildCacheKey(b, "deepl") {
+	ka := BuildCacheKey(a)
+	if ka == BuildCacheKey(b) {
 		t.Error("whitespace was normalized away")
 	}
-	if ka == BuildCacheKey(c, "deepl") {
+	if ka == BuildCacheKey(c) {
 		t.Error("leading whitespace was trimmed away")
 	}
 }
 
 // 每个会被转发给上游的参数都必须改变缓存键。
 func TestBuildCacheKeyCoversEveryForwardedParam(t *testing.T) {
-	base := BuildCacheKey(baseIdentity(), "deepl")
+	base := BuildCacheKey(baseIdentity())
 
 	tweak := map[string]func(*models.CacheIdentity){
 		"target_lang":          func(i *models.CacheIdentity) { i.TargetLang = "JA" },
@@ -188,42 +175,8 @@ func TestBuildCacheKeyCoversEveryForwardedParam(t *testing.T) {
 	for name, apply := range tweak {
 		id := baseIdentity()
 		apply(id)
-		if got := BuildCacheKey(id, "deepl"); got == base {
+		if got := BuildCacheKey(id); got == base {
 			t.Errorf("param %q is forwarded upstream but missing from the cache key", name)
 		}
-	}
-}
-
-func TestCanServe(t *testing.T) {
-	params := func(kv ...string) map[string]string {
-		m := map[string]string{}
-		for i := 0; i+1 < len(kv); i += 2 {
-			m[kv[i]] = kv[i+1]
-		}
-		return m
-	}
-
-	if !CanServe("deepl", 3, params("formality", "more")) {
-		t.Error("deepl should serve any request")
-	}
-	if !CanServe("", 5, nil) {
-		t.Error("empty provider defaults to deepl")
-	}
-
-	if CanServe("deeplx", 2, nil) {
-		t.Error("deeplx must refuse multi-text requests")
-	}
-	if CanServe("deeplx", 1, params("formality", "more")) {
-		t.Error("deeplx must refuse formality")
-	}
-	if CanServe("deeplx", 1, params("custom_instructions", "be formal")) {
-		t.Error("deeplx must refuse custom_instructions")
-	}
-	// 空值等于没传，仍可服务
-	if !CanServe("deeplx", 1, params("formality", "")) {
-		t.Error("empty param should not disqualify deeplx")
-	}
-	if !CanServe("deeplx", 1, nil) {
-		t.Error("deeplx should serve a plain single-text request")
 	}
 }

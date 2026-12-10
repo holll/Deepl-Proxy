@@ -45,7 +45,7 @@ func TestUpstream429SetsKeyCooldown(t *testing.T) {
 		usage          bool
 	}{
 		{"DeepL translation", "deepl", false},
-		{"DeepLX translation", "deeplx", false},
+		{"historical default DeepL translation", "", false},
 		{"DeepL usage", "deepl", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -81,7 +81,7 @@ func TestUpstream429SetsKeyCooldown(t *testing.T) {
 					t.Fatalf("RefreshUsage = %+v, want one 429 result", results)
 				}
 			} else {
-				_, _, failure, err := kr.Translate(ctx, Selection{Keys: []models.DeeplKey{*key}}, &provider.TranslateRequest{Text: []string{"hello"}, TargetLang: "DE"})
+				_, _, failure, err := kr.Translate(ctx, Selection{Keys: []models.DeeplKey{*key}}, &provider.TranslateRequest{FormParams: "text=hello&target_lang=DE"})
 				if err == nil || failure == nil || failure.Status != http.StatusTooManyRequests {
 					t.Fatalf("failure = %+v, err = %v, want 429", failure, err)
 				}

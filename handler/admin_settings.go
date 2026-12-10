@@ -2,6 +2,8 @@ package handler
 
 import (
 	"net/http"
+	"strconv"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -46,7 +48,6 @@ func (p settingsPatch) toMap() map[string]*string {
 		service.SettingCleanupInterval:  p.CleanupInterval,
 		service.SettingCleanupBatch:     p.CleanupBatchSize,
 		service.SettingCleanupMaxRounds: p.CleanupMaxRounds,
-		service.SettingLegacyKeyOff:     p.LegacyKeyDisabled,
 	}
 }
 
@@ -67,7 +68,7 @@ func buildSettingsView(st *service.Settings) settingsView {
 		CleanupInterval:    cfg.Cache.CleanupInterval,
 		CleanupBatchSize:   cfg.Cache.CleanupBatchSize,
 		CleanupMaxRounds:   cfg.Cache.CleanupMaxRounds,
-		LegacyKeyDisabled:  cfg.Cache.LegacyKeyDisabled,
+		LegacyKeyDisabled:  true, // kept as a read-only compatibility field for older clients
 		SetupRequired:      st.SetupRequired(),
 		RestartRequiredFor: settingsRestartRequired(),
 		Webhook:            toWebhookView(wh),
@@ -81,6 +82,7 @@ func handleAdminSettingsGet(st *service.Settings) gin.HandlerFunc {
 		delete(overrides, service.SettingServerPort)
 		delete(overrides, service.SettingAllowOrigin)
 		delete(overrides, service.SettingCookieSecret)
+		delete(overrides, service.SettingLegacyKeyOff)
 		c.JSON(http.StatusOK, gin.H{
 			"settings":  buildSettingsView(st),
 			"overrides": overrides,
@@ -101,6 +103,13 @@ func handleAdminSettingsUpdate(st *service.Settings) gin.HandlerFunc {
 		if patch.AdminToken != nil && *patch.AdminToken == "" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "管理员令牌不能为空"})
 			return
+		}
+		if patch.LegacyKeyDisabled != nil {
+			value := strings.TrimSpace(*patch.LegacyKeyDisabled)
+			if disabled, _ := strconv.ParseBool(value); value != "" && !disabled {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "v1 缓存兼容已移除，不能重新启用"})
+				return
+			}
 		}
 		all := patch.toMap()
 		if patch.Webhook != nil {

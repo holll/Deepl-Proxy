@@ -532,10 +532,27 @@ main:focus-visible {
   border-inline-start: 3px solid var(--accent);
 }
 
-.quota-summary-reading,
-.quota-summary-note {
+.quota-summary-reading {
+  flex: 2 1 20rem;
   min-inline-size: 0;
   overflow-wrap: anywhere;
+}
+
+.quota-summary-picker {
+  flex: 1 1 15rem;
+  min-inline-size: 0;
+}
+
+.quota-summary-picker select {
+  min-inline-size: 0;
+  inline-size: 100%;
+  text-overflow: ellipsis;
+}
+
+.quota-summary-scope {
+  margin-block-start: var(--sp-2);
+  color: var(--text-dim);
+  font-size: 0.8125rem;
 }
 
 .quota-summary-value {
@@ -558,7 +575,7 @@ main:focus-visible {
 
 .add-form {
   display: grid;
-  grid-template-columns: 1.05fr 1.45fr 1.35fr 0.72fr 0.9fr auto;
+  grid-template-columns: 1.05fr 1.45fr 1.35fr 0.9fr auto;
   gap: var(--sp-3);
   align-items: end;
 }
@@ -780,10 +797,20 @@ main:focus-visible {
 /* ---------- 用量进度（Key 管理） ---------- */
 
 .usage {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  min-width: 104px;
+  display: grid;
+  gap: var(--sp-2);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.usage-reading {
+  display: grid;
+  gap: var(--sp-1);
+}
+
+.usage-snapshot {
+  color: var(--text-faint);
+  font-size: 0.75rem;
 }
 
 .usage-bar {

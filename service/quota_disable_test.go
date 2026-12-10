@@ -35,8 +35,9 @@ func newQuotaTestRing(t *testing.T, endpoint string, limit int64, quotaPeriod st
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := database.UpdateUsageSnapshot(ctx, writeDB, id, nil, &limit, 0); err != nil {
-		t.Fatal(err)
+	if updated, err := database.UpdateUsageSnapshot(ctx, writeDB, id, "auth-key", endpoint,
+		database.UsageSnapshot{CharacterCount: new(int64(0)), CharacterLimit: &limit}, 1); err != nil || !updated {
+		t.Fatalf("UpdateUsageSnapshot: updated=%v err=%v", updated, err)
 	}
 	return kr, ctx
 }
@@ -142,9 +143,9 @@ func TestPermanentFailureNotifiesKeyDisabled(t *testing.T) {
 	kr.SetNotifier(notifier)
 
 	keys, _ := kr.GetActiveKeys(ctx)
-	sel, _ := kr.Select(keys, 1, nil)
+	sel := kr.Select(keys)
 	if _, _, _, err := kr.Translate(ctx, sel, &provider.TranslateRequest{
-		Text: []string{"hello"}, TargetLang: "ZH", FormParams: "text=hello&target_lang=ZH",
+		FormParams: "text=hello&target_lang=ZH",
 	}); err == nil {
 		t.Fatal("expected translate error")
 	}

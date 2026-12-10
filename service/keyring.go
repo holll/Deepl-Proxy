@@ -3,11 +3,11 @@ package service
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"math/rand/v2"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -56,7 +56,7 @@ type Keyring struct {
 	reloadMu chan struct{}
 
 	// round-robin counter
-	counter atomic.Int64
+	counter atomic.Uint64
 
 	// notifier 由 main 在启动时注入；读多写一次，用 atomic.Pointer 免锁。
 	notifier atomic.Pointer[Notifier]
@@ -217,23 +217,27 @@ func (kr *Keyring) loadFromDB(ctx context.Context, now int64) ([]models.DeeplKey
 		log.Printf("keyring: reactivate expired keys failed: %v", err)
 	}
 
-	// SQL 已过滤 status='active'，这里再筛一遍是防御性的双保险。
+	// 快照只包含能调用 DeepL API 的活跃 Key。历史不支持的行保留在数据库中。
 	keys, err := database.GetActiveKeys(ctx, kr.readDB)
 	if err != nil {
 		return nil, err
 	}
 	active := keys[:0]
 	for _, k := range keys {
-		if k.Status == "active" {
+		if k.Status == "active" && provider.IsSupported(k.Provider) {
 			active = append(active, k)
 		}
 	}
+	clear(keys[len(active):])
 	return active, nil
 }
 
 // --- Key CRUD wrappers (invalidate cache on write) ---
 
 func (kr *Keyring) AddKey(ctx context.Context, name, authKey, endpoint, prov, quotaPeriod string) (int64, error) {
+	if !provider.IsSupported(prov) {
+		return 0, provider.ErrUnsupportedProvider
+	}
 	id, err := database.InsertKey(ctx, kr.writeDB, name, authKey, endpoint, prov, quotaPeriod)
 	if err == nil {
 		kr.invalidateKeyCache()
@@ -244,36 +248,46 @@ func (kr *Keyring) AddKey(ctx context.Context, name, authKey, endpoint, prov, qu
 	return id, err
 }
 
-// fetchAndSaveUsage 查询指定 key 的用量并保存到数据库，返回用量信息。
-//
-// 注意：这里刻意不调用 invalidateKeyCache。用量快照只写
-// character_count / character_limit / last_checked_at，而 GetActiveKeys
-// 只按 status='active' 过滤，这几个字段既不参与过滤也不进入缓存键。
-// 旧实现在每次采样成功后都置脏，配合 5% 采样率会让内存缓存形同虚设，
-// 并让每个请求都掉进"锁内查库"的慢路径。
-func (kr *Keyring) fetchAndSaveUsage(ctx context.Context, keyID int64, authKey, endpoint, prov string) (*provider.UsageInfo, error) {
-	p := provider.DetectProvider(prov)
-	if !p.SupportsUsage() {
-		return nil, nil
+// fetchAndSaveUsage 查询并保存一次用量快照。用量字段不参与活跃 Key
+// 过滤或缓存键计算，采样成功无需让活跃 Key 快照失效。
+func (kr *Keyring) fetchAndSaveUsage(ctx context.Context, keyID int64, authKey, endpoint, prov string) (*provider.UsageInfo, bool, error) {
+	if !provider.IsSupported(prov) {
+		return nil, false, provider.ErrUnsupportedProvider
 	}
-	info, err := p.FetchUsage(ctx, endpoint, authKey)
+	sampledAt := time.Now().UnixMilli()
+	info, err := (provider.DeepL{}).FetchUsage(ctx, endpoint, authKey)
 	if err != nil {
 		log.Printf("keyring: fetch usage for key %d failed: %v", keyID, err)
-		return nil, err
+		return info, false, err
 	}
-	if info.Ok && (info.CharacterCount != nil || info.CharacterLimit != nil) {
-		now := time.Now().UnixMilli()
-		if err := database.UpdateUsageSnapshot(ctx, kr.writeDB, keyID, info.CharacterCount, info.CharacterLimit, now); err != nil {
-			log.Printf("keyring: save usage for key %d failed: %v", keyID, err)
-			return nil, err
-		}
+	if !info.Ok {
+		return info, false, nil
 	}
-	return info, nil
+	var snapshot database.UsageSnapshot
+	if info.CharacterCount != nil && info.CharacterLimit != nil {
+		snapshot.CharacterCount, snapshot.CharacterLimit = info.CharacterCount, info.CharacterLimit
+	}
+	if info.APIKeyCharacterCount != nil && info.APIKeyCharacterLimit != nil {
+		snapshot.APIKeyCharacterCount, snapshot.APIKeyCharacterLimit = info.APIKeyCharacterCount, info.APIKeyCharacterLimit
+	}
+	if snapshot.CharacterCount == nil && snapshot.APIKeyCharacterCount == nil {
+		return info, false, nil
+	}
+	updated, err := database.UpdateUsageSnapshot(ctx, kr.writeDB, keyID, authKey, endpoint, snapshot, sampledAt)
+	if err != nil {
+		log.Printf("keyring: save usage for key %d failed: %v", keyID, err)
+	} else if !updated {
+		err = errors.New("用量快照已被较新的采样或 Key 修改取代")
+	}
+	return info, updated, err
 }
 
 // sampleUsageAsync 以受限并发的方式后台刷新一次用量快照。
 // 并发上限已满时直接放弃本次采样——用量是尽力而为，不能因此堆积 goroutine。
 func (kr *Keyring) sampleUsageAsync(ctx context.Context, k models.DeeplKey) {
+	if !provider.IsSupported(k.Provider) {
+		return
+	}
 	kr.usageMu.Lock()
 	defer kr.usageMu.Unlock()
 	if kr.closed || kr.lifecycle.Err() != nil || ctx.Err() != nil {
@@ -290,7 +304,7 @@ func (kr *Keyring) sampleUsageAsync(ctx context.Context, k models.DeeplKey) {
 		defer func() { <-kr.usageSem }()
 		fctx, cancel := context.WithTimeout(base, usageFetchTimeout)
 		defer cancel()
-		_, _ = kr.fetchAndSaveUsage(fctx, k.ID, k.AuthKey, k.Endpoint, k.Provider)
+		_, _, _ = kr.fetchAndSaveUsage(fctx, k.ID, k.AuthKey, k.Endpoint, k.Provider)
 	})
 }
 
@@ -310,19 +324,42 @@ func (kr *Keyring) RefreshAllUsage(ctx context.Context) {
 		log.Printf("keyring: refresh all usage failed: %v", err)
 		return
 	}
+	attempted := 0
 	for _, k := range keys {
 		if ctx.Err() != nil {
 			return
 		}
+		if !provider.IsSupported(k.Provider) {
+			continue
+		}
 		fctx, cancel := context.WithTimeout(ctx, usageFetchTimeout)
-		_, _ = kr.fetchAndSaveUsage(fctx, k.ID, k.AuthKey, k.Endpoint, k.Provider)
+		_, _, _ = kr.fetchAndSaveUsage(fctx, k.ID, k.AuthKey, k.Endpoint, k.Provider)
 		cancel()
+		attempted++
 	}
-	log.Printf("keyring: refreshed usage for %d key(s)", len(keys))
+	log.Printf("keyring: queried usage for %d key(s)", attempted)
 }
 
 func (kr *Keyring) UpdateKeyByID(ctx context.Context, id int64, name, authKey, endpoint, prov, quotaPeriod, status *string) error {
-	err := database.UpdateKey(ctx, kr.writeDB, id, name, authKey, endpoint, prov, quotaPeriod, status)
+	ctx, cancel := context.WithTimeout(ctx, database.OperationTimeout)
+	defer cancel()
+	if prov != nil && !provider.IsSupported(*prov) {
+		return provider.ErrUnsupportedProvider
+	}
+
+	key, err := database.GetKeyByID(ctx, kr.readDB, id)
+	if err != nil {
+		return err
+	}
+	// A historical provider can only be disabled (or deleted). In particular an
+	// inferred provider passed by the admin endpoint must not convert its credentials.
+	disableOnly := status != nil && *status == "disabled" &&
+		name == nil && authKey == nil && endpoint == nil && prov == nil && quotaPeriod == nil
+	if !provider.IsSupported(key.Provider) && !disableOnly {
+		return provider.ErrUnsupportedProvider
+	}
+
+	err = database.UpdateKey(ctx, kr.writeDB, id, name, authKey, endpoint, prov, quotaPeriod, status)
 	if err == nil {
 		kr.invalidateKeyCache()
 	}
@@ -337,52 +374,17 @@ func (kr *Keyring) DeleteKeyByID(ctx context.Context, id int64) error {
 	return err
 }
 
-// Selection 描述一次轮询选择的结果。
-// Keys 只包含同一 provider 类别的 key，ProviderClass 与之一一对应，
-// 因此"用哪个类别建缓存键"和"实际由哪个类别服务"始终一致。
+// Selection is a read-only reference to a supported, active key snapshot and
+// a starting position within it. It does not own or copy the slice.
 type Selection struct {
-	ProviderClass string
-	Keys          []models.DeeplKey
-	Start         int
+	Keys  []models.DeeplKey
+	Start int
 }
 
-// Select 在可服务的 key 里挑一轮，并在 provider 类别之间轮询。
-//
-// 为什么要按类别分组：deepl 与 deeplx 的响应体结构不同，缓存键必须区分；
-// 若在同一次轮询里跨类别轮换，就会出现"键说 deepl、实际 deeplx"的错配。
-// 按类别轮询还能让两个类别各自维护自己的缓存空间，不会互相打掉命中率。
-func (kr *Keyring) Select(all []models.DeeplKey, textCount int, extraParams map[string]string) (Selection, bool) {
-	var groups [][]models.DeeplKey
-	var classes []string
-	classIndex := make(map[string]int, 2)
-
-	for _, k := range all {
-		if !CanServe(k.Provider, textCount, extraParams) {
-			continue
-		}
-		c := ProviderClass(k.Provider)
-		i, ok := classIndex[c]
-		if !ok {
-			i = len(groups)
-			classIndex[c] = i
-			classes = append(classes, c)
-			groups = append(groups, nil)
-		}
-		groups[i] = append(groups[i], k)
-	}
-
-	if len(groups) == 0 {
-		return Selection{}, false
-	}
-
-	sel := int(kr.counter.Add(1) - 1)
-	gi := sel % len(groups)
-	g := groups[gi]
-	return Selection{
-		ProviderClass: classes[gi],
-		Keys:          g,
-		Start:         (sel / len(groups)) % len(g),
-	}, true
+// Select chooses a round-robin start in O(1). keys must be a nonempty
+// snapshot returned by GetActiveKeys. Call this only on a cache miss.
+func (kr *Keyring) Select(keys []models.DeeplKey) Selection {
+	return Selection{Keys: keys, Start: int((kr.counter.Add(1) - 1) % uint64(len(keys)))}
 }
 
 // Translate 按 Selection 给定的起点依次尝试 key，失败时自动熔断。
@@ -399,11 +401,13 @@ func (kr *Keyring) Translate(ctx context.Context, sel Selection, req *provider.T
 
 	for i := range n {
 		k := sel.Keys[(sel.Start+i)%n]
-		prov := provider.DetectProvider(k.Provider)
-		result, err := prov.Translate(ctx, k.Endpoint, k.AuthKey, req)
+		if !provider.IsSupported(k.Provider) {
+			return nil, nil, nil, provider.ErrUnsupportedProvider
+		}
+		result, err := (provider.DeepL{}).Translate(ctx, k.Endpoint, k.AuthKey, req)
 
 		if err == nil && result.StatusCode < 500 {
-			if prov.SupportsUsage() && kr.shouldSampleUsage() {
+			if kr.shouldSampleUsage() {
 				kr.sampleUsageAsync(ctx, k)
 			}
 			key := k
@@ -431,11 +435,7 @@ func (kr *Keyring) Translate(ctx context.Context, sel Selection, req *provider.T
 		// 只有连连接都没建立（result == nil）才是真正的 network_error。
 		// 若仅以 err == nil 判断，会把这些状态码全部误判为 network_error 而永不熔断。
 		if result != nil {
-			siteType := "deeplx"
-			if k.Provider == "deepl" || k.Provider == "" {
-				siteType = provider.DetectSiteType(k.Endpoint)
-			}
-			errType = provider.ClassifyError(statusCode, body, siteType)
+			errType = provider.ClassifyError(statusCode, body, provider.DetectSiteType(k.Endpoint))
 		}
 
 		// 打印上游错误详情
@@ -573,24 +573,13 @@ func (kr *Keyring) TestKey(ctx context.Context, id int64) (KeyTestResult, error)
 	if err != nil {
 		return KeyTestResult{}, err
 	}
-	res := KeyTestResult{Provider: key.Provider, Endpoint: key.Endpoint}
-	if key.Provider == "" || key.Provider == "deepl" {
-		res.SiteType = provider.DetectSiteType(key.Endpoint)
-	} else {
-		res.SiteType = "deeplx"
+	if !provider.IsSupported(key.Provider) {
+		return KeyTestResult{}, provider.ErrUnsupportedProvider
 	}
-
-	prov := provider.DetectProvider(key.Provider)
-	// deepl 走 form-urlencoded（只读 FormParams），deeplx 读 Text，
-	// 两者都填上，测试接口才对两类 provider 都成立。
-	form := url.Values{}
-	form.Set("text", "ping")
-	form.Set("target_lang", "ZH")
+	res := KeyTestResult{Provider: key.Provider, Endpoint: key.Endpoint, SiteType: provider.DetectSiteType(key.Endpoint)}
 	start := time.Now()
-	out, err := prov.Translate(ctx, key.Endpoint, key.AuthKey, &provider.TranslateRequest{
-		Text:       []string{"ping"},
-		TargetLang: "ZH",
-		FormParams: form.Encode(),
+	out, err := (provider.DeepL{}).Translate(ctx, key.Endpoint, key.AuthKey, &provider.TranslateRequest{
+		FormParams: "target_lang=ZH&text=ping",
 	})
 	res.LatencyMS = time.Since(start).Milliseconds()
 	if out != nil {
@@ -635,61 +624,53 @@ func (kr *Keyring) RefreshUsage(ctx context.Context) []UsageRefreshResult {
 		return []UsageRefreshResult{{KeyName: "", Ok: false, Error: err.Error()}}
 	}
 
-	var results []UsageRefreshResult
-	for _, k := range keys {
+	results := make([]UsageRefreshResult, len(keys))
+	for i, k := range keys {
+		result := &results[i]
+		result.KeyID, result.KeyName = k.ID, k.Name
 		if ctx.Err() != nil {
-			break
-		}
-		if !provider.DetectProvider(k.Provider).SupportsUsage() {
-			results = append(results, UsageRefreshResult{
-				KeyName: k.Name,
-				Ok:      false,
-				Skipped: "provider does not support usage",
-			})
+			result.Skipped = "canceled"
 			continue
 		}
-		info, err := kr.fetchAndSaveUsage(ctx, k.ID, k.AuthKey, k.Endpoint, k.Provider)
+		info, updated, err := kr.fetchAndSaveUsage(ctx, k.ID, k.AuthKey, k.Endpoint, k.Provider)
+		if info != nil {
+			result.Status = info.Status
+		}
 		if err != nil {
-			results = append(results, UsageRefreshResult{
-				KeyName: k.Name,
-				Ok:      false,
-				Error:   err.Error(),
-			})
+			result.Error = err.Error()
 			continue
 		}
-		// 用量接口失败（403/401/456 等）说明 key 已不可用，按错误类型熔断，
-		// 避免前端仍显示 active。
-		if info != nil && !info.Ok {
-			siteType := "deeplx"
-			if k.Provider == "deepl" || k.Provider == "" {
-				siteType = provider.DetectSiteType(k.Endpoint)
-			}
-			errType := provider.ClassifyError(info.Status, info.Text, siteType)
+		result.Ok, result.Updated = info.Ok, updated
+		if !info.Ok {
+			// 用量接口失败按原错误分类处理熔断，不覆盖旧快照。
+			errType := provider.ClassifyError(info.Status, info.Text, provider.DetectSiteType(k.Endpoint))
 			if errType != "none" {
 				kr.applyDisable(ctx, k, errType, info.Status, info.Text, info.RetryAfter, nil)
 			}
+		} else if !updated {
+			result.Error = "上游未返回完整的用量和额度"
+		} else {
+			data := make(map[string]any, 4)
+			if info.CharacterCount != nil && info.CharacterLimit != nil {
+				data["character_count"] = *info.CharacterCount
+				data["character_limit"] = *info.CharacterLimit
+			}
+			if info.APIKeyCharacterCount != nil && info.APIKeyCharacterLimit != nil {
+				data["api_key_character_count"] = *info.APIKeyCharacterCount
+				data["api_key_character_limit"] = *info.APIKeyCharacterLimit
+			}
+			result.Data = data
 		}
-		data := map[string]any{}
-		if info.CharacterCount != nil {
-			data["character_count"] = *info.CharacterCount
-		}
-		if info.CharacterLimit != nil {
-			data["character_limit"] = *info.CharacterLimit
-		}
-		results = append(results, UsageRefreshResult{
-			KeyName: k.Name,
-			Ok:      info.Ok,
-			Status:  info.Status,
-			Data:    data,
-		})
 	}
 	return results
 }
 
-// UsageRefreshResult 用量刷新结果
+// UsageRefreshResult 用量刷新结果。Ok 不保证得到可保存的快照，Updated 才表示实际写入。
 type UsageRefreshResult struct {
+	KeyID   int64          `json:"key_id,omitempty"`
 	KeyName string         `json:"key"`
 	Ok      bool           `json:"ok"`
+	Updated bool           `json:"updated"`
 	Skipped string         `json:"skipped,omitempty"`
 	Status  int            `json:"status,omitempty"`
 	Data    map[string]any `json:"data,omitempty"`

@@ -55,7 +55,6 @@ const dom = {
   fAuth: byId('fAuth'),
   fEndpoint: byId('fEndpoint'),
   fEndpointSelect: byId('fEndpointSelect'),
-  fProvider: byId('fProvider'),
   fQuota: byId('fQuota'),
   nameField: byId('nameField'),
   endpointField: byId('endpointField'),
@@ -66,6 +65,7 @@ const dom = {
 
   tb: byId('tb'),
   keysCount: byId('keysCount'),
+  quotaKey: byId('quotaKey'),
   quotaValue: byId('quotaValue'),
   quotaUnit: byId('quotaUnit'),
   quotaNote: byId('quotaNote'),
@@ -107,7 +107,6 @@ const dom = {
   sCleanupInterval: byId('sCleanupInterval'),
   sCleanupBatch: byId('sCleanupBatch'),
   sCleanupRounds: byId('sCleanupRounds'),
-  sLegacyOff: byId('sLegacyOff'),
 
   wEnabled: byId('wEnabled'),
   wFormat: byId('wFormat'),
@@ -133,6 +132,7 @@ const state = {
   settingsDirty: false,
   settingsBaseline: null,
   keys: [],
+  usageResults: new Map(),
   page: { limit: Number(dom.pageSize.value) || 30, offset: 0, total: 0 }
 };
 
@@ -141,6 +141,11 @@ const dateTimeFormat = new Intl.DateTimeFormat('zh-CN', {
   hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
 });
 const numberFormat = new Intl.NumberFormat('zh-CN');
+// 总览固定使用 K、M 等缩写，而不是 zh-CN 的万、亿。
+const quotaNumberFormat = new Intl.NumberFormat('en-US', {
+  notation: 'compact',
+  maximumFractionDigits: 2
+});
 
 /* ---------------- 提示 ------------- */
 
@@ -181,8 +186,8 @@ function setBusy(button, busy, label) {
   }
 }
 
-async function withBusy(button, work, failureLabel) {
-  setBusy(button, true);
+async function withBusy(button, work, failureLabel, busyLabel) {
+  setBusy(button, true, busyLabel);
   try {
     await work();
   } catch (err) {
@@ -285,7 +290,11 @@ function showApp() {
   dom.loginError.textContent = '';
   dom.token.removeAttribute('aria-invalid');
   dom.tokenField.classList.remove('is-invalid');
-  setQuotaSummary('加载中…', '按最近获取的用量计算');
+  state.keys = [];
+  state.usageResults.clear();
+  dom.tb.replaceChildren();
+  resetQuotaPicker('等待 Key 列表');
+  setQuotaSummary('加载中…', '仅显示所选 Key 的最近快照，不跨 Key 加总。');
   dom.app.hidden = false;
 }
 
@@ -324,6 +333,11 @@ function countdownText(until) {
 
 /* ---------------- Key 列表 ---------------- */
 
+function isSupportedKey(key) {
+  const provider = String(key.provider ?? '').trim().toLowerCase();
+  return provider === '' || provider === 'deepl';
+}
+
 function statusBadge(status) {
   if (status === 'active') return '<span class="badge badge-ok">可用</span>';
   if (status === 'dead') return '<span class="badge badge-danger">已熔断</span>';
@@ -340,7 +354,6 @@ function disableReason(key) {
 }
 
 function siteBadge(key) {
-  if (key.provider === 'deeplx') return '<span class="badge badge-info">deeplx</span>';
   switch (key.site_type) {
     case 'deepl_pro': return '<span class="badge badge-info">deepl-pro</span>';
     case 'deepl_free': return '<span class="badge badge-ok">deepl free</span>';
@@ -349,17 +362,39 @@ function siteBadge(key) {
   }
 }
 
-function keyUsage(key) {
-  // DeepLX 没有用量接口；即使有旧快照，也不视为当前额度。
-  const count = key.provider === 'deeplx' ? undefined : key.character_count;
-  const limit = key.provider === 'deeplx' ? undefined : key.character_limit;
-  const hasCount = Number.isSafeInteger(count) && count >= 0;
-  const hasLimit = Number.isSafeInteger(limit) && limit >= 0;
+function isOfficialUsageEndpoint(endpoint) {
+  try {
+    const { origin } = new URL(endpoint);
+    return origin === 'https://api.deepl.com' || origin === 'https://api-free.deepl.com';
+  } catch {
+    return false;
+  }
+}
+
+function quotaReading(count, limit, official) {
+  if (!Number.isSafeInteger(count) || count < 0 || !Number.isSafeInteger(limit) || limit < 0) return null;
+  const unconfigured = official && limit === 1_000_000_000_000;
+  return { used: count, limit, unconfigured, remaining: unconfigured ? null : Math.max(0, limit - count) };
+}
+
+function quotaScopes(key) {
+  const official = isOfficialUsageEndpoint(key.endpoint);
   return {
-    used: hasCount ? count : null,
-    limit: hasLimit ? limit : null,
-    remaining: hasCount && hasLimit && limit > 0 ? Math.max(0, limit - count) : null
+    own: quotaReading(key.api_key_character_count, key.api_key_character_limit, official),
+    upstream: quotaReading(key.character_count, key.character_limit, official),
+    upstreamLabel: official ? '账号级' : '上游口径'
   };
+}
+
+function snapshotTime(key) {
+  return Number.isSafeInteger(key.last_checked_at) && key.last_checked_at > 0 && key.last_checked_at <= 8.64e15
+    ? `快照：${fmtTs(key.last_checked_at)}` : '尚无快照时间';
+}
+
+function quotaText(reading, format = numberFormat) {
+  if (!reading) return '未提供';
+  if (reading.unconfigured) return '未设上限';
+  return format.format(reading.remaining);
 }
 
 function setQuotaSummary(value, note, showUnit = false) {
@@ -368,62 +403,84 @@ function setQuotaSummary(value, note, showUnit = false) {
   dom.quotaNote.textContent = note;
 }
 
-function renderQuotaSummary(keys) {
-  let active = 0;
-  let unlimited = 0;
-  let unknown = 0;
-  let total = 0n;
-  for (const key of keys) {
-    if (key.status !== 'active') continue;
-    active += 1;
-    const { limit, remaining } = keyUsage(key);
-    if (limit === 0) unlimited += 1;
-    else if (remaining === null) unknown += 1;
-    else total += BigInt(remaining);
-  }
+function resetQuotaPicker(label) {
+  dom.quotaKey.replaceChildren(new Option(label, ''));
+  dom.quotaKey.disabled = true;
+}
 
-  if (!active) {
-    setQuotaSummary('0', '没有已启用的 Key', true);
+function renderQuotaPicker(keys) {
+  const selected = dom.quotaKey.value;
+  const active = keys.filter((key) => key.status === 'active' && isSupportedKey(key));
+  if (!active.length) {
+    resetQuotaPicker('无已启用的 Key');
+    setQuotaSummary('—', '没有已启用的 Key。');
     return;
   }
+  dom.quotaKey.replaceChildren(...active.map((key) => new Option(
+    `#${key.id}${key.name ? ` · ${key.name}` : ''}`, String(key.id)
+  )));
+  if (active.some((key) => String(key.id) === selected)) dom.quotaKey.value = selected;
+  dom.quotaKey.disabled = false;
+  renderSelectedQuota();
+}
 
-  const details = [`${numberFormat.format(active)} 个 Key 已启用`];
-  if (unlimited) details.push(`${numberFormat.format(unlimited)} 个不限额度`);
-  if (unknown) details.push(`${numberFormat.format(unknown)} 个用量未知`);
-  if (unlimited) setQuotaSummary('不限', details.join(' · '));
-  else if (unknown === active) setQuotaSummary('未知', details.join(' · '));
-  else {
-    details.push(unknown ? '仅合计已知额度' : '按最近获取的用量计算');
-    setQuotaSummary(numberFormat.format(total), details.join(' · '), true);
-  }
+function renderSelectedQuota() {
+  const key = state.keys.find((entry) => String(entry.id) === dom.quotaKey.value);
+  if (!key) return;
+  const { own, upstream, upstreamLabel } = quotaScopes(key);
+  const note = [`${upstreamLabel}剩余：${quotaText(upstream)}${upstream?.remaining != null ? ' 字符' : ''}`, snapshotTime(key)];
+  if (!own) note.push('上游未提供独立 Key 额度，不用其他口径代替');
+  setQuotaSummary(quotaText(own, quotaNumberFormat), note.join(' · '), own?.remaining != null);
+}
+
+function quotaUsageRow(label, reading) {
+  const remainder = `${quotaText(reading)}${reading?.remaining != null ? ' 字符' : ''}`;
+  const used = reading ? numberFormat.format(reading.used) : '';
+  const max = reading && !reading.unconfigured ? numberFormat.format(reading.limit) : '';
+  const pct = reading && !reading.unconfigured && reading.limit > 0
+    ? Math.min(100, Math.round(reading.used / reading.limit * 100)) : null;
+  const level = pct >= 95 ? ' is-danger' : pct >= 80 ? ' is-warn' : '';
+  return `<div class="usage-reading">
+      <span class="usage-remaining">${label}剩余：${remainder}</span>
+      ${pct !== null ? `<span class="usage-bar${level}" aria-hidden="true" data-pct="${pct}"><i></i></span>` : ''}
+      ${reading ? `<span class="usage-amount">已用 ${used}${max ? ` / ${max}` : ''} 字符</span>` : ''}
+    </div>`;
 }
 
 function usageCell(key) {
-  const { used: count, limit, remaining: balance } = keyUsage(key);
-  if (count === null && limit === null) return '<span class="cell-note">未获取</span>';
-
-  const used = count === null ? '未知' : numberFormat.format(count);
-  const total = limit === null ? '未知' : limit === 0 ? '不限' : numberFormat.format(limit);
-  const hasQuota = balance !== null;
-  const pct = hasQuota ? Math.min(100, Math.round((count / limit) * 100)) : null;
-  const level = pct >= 95 ? ' is-danger' : pct >= 80 ? ' is-warn' : '';
-  const remaining = limit === 0 ? '不限' : hasQuota ? `${numberFormat.format(balance)} 字符` : '未知';
-  const amount = hasQuota ? `${pct}%(${used}/${total})` : `已用 ${used} / ${total} 字符`;
+  const { own, upstream, upstreamLabel } = quotaScopes(key);
+  const result = state.usageResults.get(key.id);
+  const feedback = result?.skipped ? '本次未查询' : result && !result.updated ? '本次刷新失败' : '';
   return `<div class="usage">
-      <span class="usage-remaining">剩余 ${remaining}</span>
-      ${hasQuota ? `<span class="usage-bar${level}" aria-hidden="true" data-pct="${pct}"><i></i></span>` : ''}
-      <span class="usage-amount">${amount}</span>
+      ${quotaUsageRow('Key 级', own)}
+      ${quotaUsageRow(upstreamLabel, upstream)}
+      <span class="usage-snapshot">${snapshotTime(key)}${feedback ? ` · ${feedback}` : ''}</span>
     </div>`;
 }
 
 function keyRow(key) {
+  const name = key.name || '';
+  const endpoint = key.endpoint || '';
+  const deleteButton = `<button class="btn btn-sm btn-quiet-danger" type="button" data-action="delete" data-id="${key.id}" data-name="${esc(name)}">删除</button>`;
+
+  if (!isSupportedKey(key)) {
+    return `<tr data-id="${key.id}">
+      <td class="cell-id" data-label="ID">#${key.id}</td>
+      <td class="cell-mono" data-label="名称"><span class="truncate" title="${esc(name)}">${esc(name) || '—'}</span></td>
+      <td class="cell-mono" data-label="Endpoint"><span class="truncate truncate-wide" title="${esc(endpoint)}">${esc(endpoint) || '—'}</span></td>
+      <td data-label="站点">—</td>
+      <td data-label="状态"><span class="badge badge-warn">不再支持</span></td>
+      <td data-label="用量">—</td>
+      <td data-label="截至">—</td>
+      <td class="cell-actions" data-label="操作">${deleteButton}</td>
+    </tr>`;
+  }
+
   const until = key.disabled_until && key.status !== 'active'
     ? `<span class="countdown" data-until="${Number(key.disabled_until)}">${countdownText(key.disabled_until)}</span>`
     : '—';
   const toggleTo = (key.status === 'active' || key.status === 'dead') ? 'disabled' : 'active';
   const toggleLabel = toggleTo === 'disabled' ? '禁用' : '启用';
-  const name = key.name || '';
-  const endpoint = key.endpoint || '';
   const errorTitle = key.last_error_message ? ` title="${esc(key.last_error_message)}"` : '';
 
   return `<tr data-id="${key.id}">
@@ -438,7 +495,7 @@ function keyRow(key) {
       <button class="btn btn-sm" type="button" aria-haspopup="dialog" data-action="view-key" data-id="${key.id}" data-name="${esc(name)}">查看 Key</button>
       <button class="btn btn-sm" type="button" data-action="test" data-id="${key.id}" data-name="${esc(name)}">测试</button>
       <button class="btn btn-sm" type="button" data-action="toggle" data-id="${key.id}" data-to="${toggleTo}" data-name="${esc(name)}">${toggleLabel}</button>
-      <button class="btn btn-sm btn-quiet-danger" type="button" data-action="delete" data-id="${key.id}" data-name="${esc(name)}">删除</button>
+      ${deleteButton}
     </td>
   </tr>`;
 }
@@ -453,12 +510,13 @@ function applyUsageBars(root) {
 }
 
 function keyStatusRank(key) {
+  if (!isSupportedKey(key)) return 3;
   if (key.disable_type === 'quota') return 2;
   return key.status === 'active' ? 0 : 1;
 }
 
 function renderKeys() {
-  renderQuotaSummary(state.keys);
+  renderQuotaPicker(state.keys);
   dom.keysCount.textContent = state.keys.length ? `${numberFormat.format(state.keys.length)} 个 Key` : '';
   dom.tb.innerHTML = state.keys.length
     ? [...state.keys].sort((a, b) => keyStatusRank(a) - keyStatusRank(b)).map(keyRow).join('')
@@ -479,8 +537,11 @@ async function loadKeys(options) {
     return true;
   } catch (err) {
     if (gen !== state.gen) return false;
-    setQuotaSummary('无法读取', 'Key 列表加载失败，请重试');
-    notify(`Key 列表加载失败：${err.message}`, 'error');
+    dom.quotaKey.disabled = true;
+    dom.keysCount.textContent = state.keys.length ? '当前显示上次读取的列表' : '';
+    setQuotaSummary('无法读取', 'Key 列表加载失败，请重试。');
+    if (options?.onError) options.onError(err);
+    else notify(`Key 列表加载失败：${err.message}`, 'error');
     return false;
   }
 }
@@ -889,24 +950,17 @@ async function addKey(event) {
   const name = dom.fName.value.trim();
   const endpoint = currentEndpoint();
   const authKey = dom.fAuth.value.trim();
-  const provider = dom.fProvider.value;
   const quota = dom.fQuota.value;
 
-  // 自动识别依赖 Key 后缀（:fx 官方免费 / :dp 第三方，其余按官方付费）；
-  // deeplx 没有可推断的规则，必须显式给 Endpoint。
-  let endpointError = '';
-  if (!endpoint) endpointError = '请填写 Endpoint';
-  else if (endpoint === 'auto' && provider === 'deeplx') endpointError = 'deeplx 需要显式选择 Endpoint';
-
   const nameInvalid = !name;
-  const endpointInvalid = Boolean(endpointError);
+  const endpointInvalid = !endpoint;
   markField(dom.nameField, nameInvalid);
   markField(dom.endpointField, endpointInvalid);
   dom.addError.textContent = '';
 
   if (nameInvalid || endpointInvalid) {
-    dom.addError.textContent = nameInvalid ? '请填写 Name' : endpointError;
-    (nameInvalid ? dom.fName : dom.fAuth).focus();
+    dom.addError.textContent = nameInvalid ? '请填写 Name' : '请填写 Endpoint';
+    (nameInvalid ? dom.fName : dom.fEndpoint).focus();
     return;
   }
 
@@ -914,7 +968,7 @@ async function addKey(event) {
   try {
     await api(API.keys, {
       method: 'POST',
-      body: JSON.stringify({ name, auth_key: authKey, endpoint, provider, quota_period: quota })
+      body: JSON.stringify({ name, auth_key: authKey, endpoint, provider: 'deepl', quota_period: quota })
     });
     dom.fName.value = '';
     dom.fAuth.value = '';
@@ -1074,7 +1128,6 @@ function fillSettings(settings) {
   dom.sCleanupInterval.value = settings.cleanup_interval;
   dom.sCleanupBatch.value = settings.cleanup_batch_size;
   dom.sCleanupRounds.value = settings.cleanup_max_rounds;
-  dom.sLegacyOff.checked = !!settings.legacy_key_disabled;
 
   const wh = settings.webhook || {};
   dom.wEnabled.checked = !!wh.enabled;
@@ -1126,7 +1179,6 @@ function settingsBudget() {
     cleanup_interval: dom.sCleanupInterval.value,
     cleanup_batch_size: dom.sCleanupBatch.value,
     cleanup_max_rounds: dom.sCleanupRounds.value,
-    legacy_key_disabled: dom.sLegacyOff.checked ? 'true' : 'false',
     webhook: {
       enabled: dom.wEnabled.checked ? 'true' : 'false',
       format: dom.wFormat.value,
@@ -1283,12 +1335,34 @@ dom.reload.addEventListener('click', () => {
   withBusy(dom.reload, refreshAll, '刷新失败');
 });
 
+dom.quotaKey.addEventListener('change', renderSelectedQuota);
+
+function usageRefreshFeedback(results) {
+  if (!results.length) return { message: '未刷新用量：没有已启用的 Key。', ok: false };
+  if (results.some((result) => !Number.isSafeInteger(result.key_id))) {
+    return { message: '用量刷新未完成：服务未能读取待查询的 Key 列表。', ok: false };
+  }
+  const updated = results.filter((result) => result.updated === true).length;
+  const skipped = results.filter((result) => result.skipped && result.updated !== true).length;
+  const failed = results.length - updated - skipped;
+  if (!failed && !skipped) return { message: `已更新 ${updated} 个 Key 的用量快照。`, ok: true };
+  return { message: `用量刷新：${updated} 个已更新，${failed} 个失败，${skipped} 个未查询。未更新项仍显示此前可用的快照。`, ok: false };
+}
+
 dom.refresh.addEventListener('click', () => {
   withBusy(dom.refresh, async () => {
-    await api(API.usage, { method: 'POST' });
-    notify('已刷新用量', 'ok');
-    await loadKeys({ silent: true });
-  }, '刷新用量失败');
+    const gen = state.gen;
+    // 服务端最多用 45 秒收集一批；让它先返回逐项结果，而不是客户端先中断。
+    const data = await api(API.usage, { method: 'POST', timeout: 50000 });
+    if (gen !== state.gen) return;
+    if (!Array.isArray(data?.results) || data.results.some((result) => !result || typeof result.updated !== 'boolean')) {
+      throw new ApiError('无法确认逐项结果，请重新读取 Key 列表');
+    }
+    state.usageResults = new Map(data.results.filter((result) => Number.isSafeInteger(result.key_id)).map((result) => [result.key_id, result]));
+    const { message, ok } = usageRefreshFeedback(data.results);
+    const loaded = await loadKeys({ silent: true, onError: (err) => notify(`${message} Key 列表重新读取失败：${err.message}`, 'error') });
+    if (loaded) notify(message, ok ? 'ok' : undefined);
+  }, '刷新用量失败', '刷新用量中…');
 });
 
 dom.logout.addEventListener('click', () => {
